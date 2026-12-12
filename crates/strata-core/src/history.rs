@@ -124,6 +124,39 @@ impl Edit {
         }
     }
 
+    /// Follow a moved or deleted start point in the player settings. This is
+    /// called after the object edit, including edits made live by a drag.
+    pub fn sync_player_starts(self, doc: &mut MapDocument) -> Self {
+        fn change(edit: &Edit, at: glam::Vec2) -> Option<Option<glam::Vec2>> {
+            match edit {
+                Edit::Object { before: Some(old), after, .. }
+                    if old.is_start_location() && old.position.truncate() == at =>
+                {
+                    Some(after.as_ref().filter(|o| o.is_start_location()).map(|o| o.position.truncate()))
+                }
+                Edit::Batch(edits) => edits.iter().find_map(|e| change(e, at)),
+                _ => None,
+            }
+        }
+        let mut before = None;
+        for i in 0..doc.info.players.len() {
+            let current = doc.info.players[i].start_location;
+            if let Some(next) = current.and_then(|pos| change(&self, pos)) {
+                if current != next {
+                    before.get_or_insert_with(|| Box::new(doc.info.clone()));
+                    doc.info.players[i].start_location = next;
+                }
+            }
+        }
+        match before {
+            Some(before) => {
+                doc.dirty.info = true;
+                Edit::Batch(vec![self, Edit::Info { before, after: Box::new(doc.info.clone()) }])
+            }
+            None => self,
+        }
+    }
+
     /// Components this edit touches.
     pub fn dirty(&self) -> DirtyFlags {
         let mut d = DirtyFlags::default();

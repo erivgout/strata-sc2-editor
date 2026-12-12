@@ -4,7 +4,7 @@ use egui::{Color32, Label, RichText, Sense, Ui};
 use strata_core::validate::{Problem, Severity, Target};
 
 use crate::panels::Tab;
-use crate::state::{AppAction, EditorState};
+use crate::state::{AppAction, EditorState, Mode};
 use crate::theme::{self, Tokens};
 
 #[derive(Default)]
@@ -45,6 +45,7 @@ fn check_mark(ui: &mut Ui, c: Color32) {
 fn target_hint(state: &EditorState, t: &Target) -> String {
     match t {
         Target::Map => "Map properties".into(),
+        Target::StartLocations => "Place start locations".into(),
         Target::Object(id) => state
             .doc
             .objects
@@ -68,11 +69,20 @@ fn target_hint(state: &EditorState, t: &Target) -> String {
 pub fn navigate(state: &mut EditorState, target: &Target) {
     match target {
         Target::Map => state.request(AppAction::FocusTab(Tab::MapProps)),
+        Target::StartLocations => {
+            state.mode = Mode::Points;
+            state.ui.viewport.tools.settings.point_type = strata_core::known::POINT_START_LOCATION.into();
+            state.request(AppAction::FocusTab(Tab::Viewport));
+            state.request(AppAction::FocusTab(Tab::Inspector));
+        }
         Target::Object(id) => {
             if let Some(o) = state.doc.objects.get(*id) {
                 let pos = o.position.truncate();
                 state.selection.objects.clear();
                 state.selection.objects.insert(*id);
+                state.selection.region = None;
+                state.selection.camera = None;
+                state.mode = Mode::Select;
                 state.request(AppAction::FocusTab(Tab::Viewport));
                 state.request(AppAction::FrameWorld(pos));
             }
@@ -85,7 +95,10 @@ pub fn navigate(state: &mut EditorState, target: &Target) {
                     .map(|s| s.bounds())
                     .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
                     .map(|(lo, hi)| (lo + hi) * 0.5);
+                state.selection.objects.clear();
+                state.selection.camera = None;
                 state.selection.region = Some(*id);
+                state.mode = Mode::Select;
                 state.request(AppAction::FocusTab(Tab::Viewport));
                 if let Some(c) = center {
                     state.request(AppAction::FrameWorld(c));
@@ -93,15 +106,7 @@ pub fn navigate(state: &mut EditorState, target: &Target) {
             }
         }
         Target::Trigger(name) => {
-            if let Some(t) = state
-                .doc
-                .triggers
-                .triggers()
-                .into_iter()
-                .find(|t| &t.name == name)
-            {
-                state.selection.trigger = Some(t.id);
-            }
+            super::triggers::reveal(state, name);
             state.request(AppAction::FocusTab(Tab::Triggers));
         }
         Target::Data { class, id } => {
@@ -166,7 +171,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState) {
                         .horizontal(|ui| {
                             marker(ui, color(&tk, p.severity));
                             let text = if selected {
-                                RichText::new(&p.message).color(tk.accent)
+                                RichText::new(&p.message).color(tk.accent_text)
                             } else {
                                 RichText::new(&p.message)
                             };
@@ -178,12 +183,8 @@ pub fn show(ui: &mut Ui, state: &mut EditorState) {
                                         .sense(Sense::click())
                                         .selectable(false),
                                 );
-                                ui.label(
-                                    RichText::new(target_hint(state, &p.target))
-                                        .color(tk.text_dim)
-                                        .small(),
-                                );
-                                r
+                                let link = ui.link(RichText::new(target_hint(state, &p.target)).small());
+                                r.union(link)
                             })
                             .inner
                         })

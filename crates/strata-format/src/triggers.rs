@@ -17,7 +17,7 @@
 //!   strings are always written back byte-identical while the library is
 //!   still just that note — even if the trigger flag is dirty. Strata can't
 //!   merge its own triggers into editor-made ones yet, so saving such a map
-//!   with Strata triggers/variables/script is refused rather than replacing
+//!   with Strata triggers/variables/functions/script is refused rather than replacing
 //!   `MapScript.galaxy` (which would silently disable every editor trigger).
 //! - **No triggers at all** (new map): JSON and script are generated.
 
@@ -58,7 +58,7 @@ pub fn editor_trigger_names(files: &FileMap) -> Vec<String> {
 /// The placeholder `custom_script` for maps whose triggers come from the SC2 editor.
 pub fn editor_note(files: &FileMap) -> String {
     let names = editor_trigger_names(files);
-    let mut s = String::from("// Strata: this map's triggers were made in the StarCraft II editor and are\n");
+    let mut s = format!("{} and are\n", strata_core::document::EDITOR_TRIGGER_NOTE);
     s.push_str("// preserved unchanged (Triggers, MapScript.galaxy). Adding Strata triggers,\n");
     s.push_str("// variables or script is not supported for these maps yet; saving would refuse.\n");
     if !names.is_empty() {
@@ -84,7 +84,7 @@ pub fn load(files: &FileMap) -> TriggerLibrary {
 }
 
 fn is_placeholder(lib: &TriggerLibrary, files: &FileMap) -> bool {
-    lib.items.is_empty() && lib.variables.is_empty() && lib.custom_script == editor_note(files)
+    lib.items.is_empty() && lib.variables.is_empty() && lib.functions.is_empty() && lib.custom_script == editor_note(files)
 }
 
 fn crlf(s: &str) -> String {
@@ -108,7 +108,7 @@ pub fn save(doc: &MapDocument, orig: &FileMap, out: &mut FileMap) -> Result<(), 
         // Replacing MapScript.galaxy would silently disable every trigger made
         // in the SC2 editor, so refuse instead.
         return Err(crate::FormatError::Unsupported(
-            "this map's triggers were made in the StarCraft II editor, and Strata can't combine its own triggers with them yet. Undo or delete the Strata triggers, variables and script, then save again.".into(),
+            "this map's triggers were made in the StarCraft II editor, and Strata can't combine its own triggers with them yet. Undo or delete the Strata triggers, variables, functions and script, then save again.".into(),
         ));
     }
     let json = serde_json::to_vec_pretty(&doc.triggers)
@@ -138,6 +138,11 @@ mod tests {
         doc.dirty.triggers = true;
         let mut out = FileMap::new();
         save(&doc, &files, &mut out).unwrap();
+        assert!(out.is_empty());
+        let mut with_function = doc.clone();
+        let id = with_function.triggers.alloc_id();
+        with_function.triggers.functions.push(strata_core::triggers::CustomFunction::new(id, "Helper"));
+        assert!(save(&with_function, &files, &mut out).is_err(), "a new function must never be silently dropped");
         assert!(out.is_empty());
         // Adding Strata triggers would replace the editor's script and disable
         // its triggers in game, so saving refuses and writes nothing.

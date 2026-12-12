@@ -58,6 +58,10 @@ pub enum LinkKind {
     /// The server just saved the editor's map to `path`.
     Saved {
         path: String,
+        /// Document generation and history revision sent with the snapshot.
+        /// Older peers omit this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<[u64; 2]>,
     },
 }
 

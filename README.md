@@ -49,13 +49,22 @@ What works today:
   weapons and names straight from your StarCraft II install (in a browser,
   pick the install folder once). The Data editor shows inherited values,
   such as Marine's 45 life.
-- Map editing: 3D terrain with sculpt, paint, cliff level and pathing
-  brushes; units, doodads, points, start locations, regions and cameras.
+- Choose Melee or Custom when creating a map. Melee maps at least 48 × 48
+  cells start with two assigned locations, minerals and gas. Uncheck
+  **Place two starts with minerals and gas** to place them yourself. Without
+  start locations a melee game can end immediately. Custom starts with an
+  empty trigger library. Both modes offer 24 tilesets and a starting cliff level.
+- Sculpt, paint, set cliff levels and edit pathing with strokes or a uniform
+  rectangular fill. In Select mode, search the Inspector by name, type or
+  `#id` and double-click a result to frame it on the map.
+  Place start locations in Points mode, then assign them to player slots
+  in Map properties.
   The unit picker shows each unit's icon and filters by object family,
   race and object type like the official palette; placing keeps the tool
   active so you can click down several units (Esc leaves it).
-- Triggers: editor with a searchable library of 348 functions taken from the
-  game's own trigger library, live Galaxy script with a linter.
+- In Triggers, start with an editable welcome message, delayed reminder or
+  recurring wave. Search the game's trigger library and inspect live Galaxy
+  output. Click a problem to jump to the affected trigger or missing text.
 - Problems checks your data against the game's own: with the game data
   loaded, every parent, link field and placed unit or doodad type must name
   a real entry, not just look plausible. It also warns when start locations
@@ -72,14 +81,15 @@ What works today:
 ## Known issues
 
 - Maps whose triggers were made in the official editor keep those triggers
-  untouched, but Strata can't add its own triggers to them yet: saving such a
-  map with Strata triggers is refused rather than breaking the existing ones.
+  untouched. The Galaxy panel shows the original script when present and
+  lets you inspect a separate Strata draft. Strata cannot merge the draft
+  into that archive. Save a `.strata.json` project to keep your draft.
 - Cliff edits and ramps (`make_ramp`) change cliff levels and heights but
   don't generate StarCraft II's cliff or ramp meshes yet.
 - Water and the unbuildable / no-fly pathing flags can't be edited yet.
 - Editing `DocInfo/*` or player-name strings in the Text panel may be
-  overridden by Map properties on save; teams and start locations edited in
-  Map properties aren't saved yet.
+  overridden by Map properties on save. Team assignments are not saved in
+  SC2Map archives yet.
 - `strata-mcp --http` (opt-in) is loopback-only and Origin-checked but does
   not require the pairing token yet; the default stdio transport is
   unaffected.
@@ -140,6 +150,25 @@ The binary is called `strata`. On Linux you may need the usual windowing
 development packages (for example `libxkbcommon-dev`, `libgtk-3-dev` for file
 dialogs).
 
+### In-game regression tests on Windows
+
+With StarCraft II installed and closed, run these commands from the project
+root in PowerShell. They build the MCP server and install the Python test
+dependencies in an isolated environment under `target`.
+
+```powershell
+cargo build --locked -p strata-mcp
+python -m venv target/playtest-env
+./target/playtest-env/Scripts/python.exe -m pip install s2clientprotocol protobuf==3.20.3 websocket-client
+./target/playtest-env/Scripts/python.exe scripts/playtest.py
+```
+
+The [playtest](scripts/playtest.py) generates two temporary maps through MCP,
+saves and reopens each, and runs them locally through the StarCraft II client
+API. It checks five waves, unit movement down a painted plateau, player starts
+and mineral income. It leaves the editor's test map alone. Pass `--sc2-dir`
+for a different game installation or `--mcp` for a release binary.
+
 ### Web
 
 ```sh
@@ -177,6 +206,9 @@ On macOS, Ctrl is Cmd. Press F1 in the app for the full list.
 | Keyboard shortcuts | F1 |
 | Modes: Select, Sculpt, Paint, Cliffs, Pathing | 1, 2, 3, 4, 5 |
 | Modes: Units, Doodads, Points, Regions, Cameras | 6, 7, 8, 9, 0 |
+| Sample a flatten height, dominant texture or cliff level under the pointer | I |
+| Preview a rectangular terrain fill and release to apply | Shift+drag |
+| Cancel the current terrain edit | Esc |
 
 Undo, redo and the number keys pause while a text field has focus. Browsers
 reserve some shortcuts (such as Ctrl+N); use the menu or the command palette
@@ -194,9 +226,11 @@ in place; nothing is uploaded). No Blizzard data ships with Strata.
 
 ## AI assistants (MCP)
 
-Strata ships an MCP server so assistants such as Claude can inspect and edit
-maps, headless or live inside the running editor, with every change undoable
-and labeled in History. See [`crates/strata-mcp`](crates/strata-mcp).
+The [MCP setup guide](crates/strata-mcp/README.md) covers headless editing
+and working live in the editor. Agents can look up exact trigger parameters,
+preview terrain, placement and trigger edits together, then apply them as
+one undoable History entry. Try the [tested wave example](crates/strata-mcp/examples/wave.json)
+on a new custom map.
 
 ## Project layout
 

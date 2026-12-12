@@ -52,7 +52,7 @@ $remote = (git ls-remote origin refs/heads/main).Split()[0]
 if ($head -ne $remote) { throw "HEAD ($head) is not what origin/main has ($remote). Push first." }
 
 $env:RUSTFLAGS = "-C target-feature=+crt-static"
-cargo build --release --target x86_64-pc-windows-msvc -p strata-app -p strata-mcp
+cargo build --locked --release --target x86_64-pc-windows-msvc -p strata-app -p strata-mcp
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
 $out = Join-Path $root "target/release-assets/v$Version"
@@ -76,6 +76,6 @@ foreach ($f in $files + @(@{ From = (Join-Path $out $setup); Name = $setup })) {
 }
 
 if (-not $Notes) { $Notes = "Strata v$Version" }
-gh release create "v$Version" @assets --repo erivgout/strata-sc2-editor --title "Strata v$Version" --notes $Notes --target main
+gh release create "v$Version" @assets --repo erivgout/strata-sc2-editor --title "Strata v$Version" --notes $Notes --target $head
 if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
 Write-Host "Released v${Version}: https://github.com/erivgout/strata-sc2-editor/releases/tag/v$Version"

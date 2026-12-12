@@ -383,8 +383,12 @@ fn describe_request(kind: &LinkKind) -> String {
 }
 
 /// Whether replacing the open map would lose unsaved work.
+fn editing(state: &EditorState) -> bool {
+    state.ui.viewport.tools.is_busy() || state.ui.inspector.editing()
+}
+
 fn has_unsaved_changes(state: &EditorState) -> bool {
-    state.history.is_modified()
+    state.history.is_modified() || editing(state)
 }
 
 fn status_json(state: &EditorState) -> Value {
@@ -409,7 +413,12 @@ fn apply(state: &mut EditorState, kind: LinkKind) -> Result<Value, String> {
     if kind.is_edit() && !state.ui.mcp.settings.allow_edits {
         return Err(link::EDITS_DISABLED.into());
     }
-    let out = match kind {
+    let document = matches!(kind, LinkKind::Query(strata_core::ops::query::Query::Document));
+    if (kind.is_edit() || document) && editing(state) {
+        return Err("An editor gesture or property edit is in progress. Retry when the edit finishes.".into());
+    }
+    let snapshot = [state.doc_generation, state.history.revision()];
+    let mut out = match kind {
         LinkKind::Op(op) => {
             let result = state.run_op(op, Origin::Mcp).map_err(|e| e.to_string())?;
             let label = state
@@ -453,7 +462,10 @@ fn apply(state: &mut EditorState, kind: LinkKind) -> Result<Value, String> {
             state.toast(ToastKind::Info, format!("The AI opened {name}"));
             json!({"loaded": name})
         }
-        LinkKind::Saved { path } => {
+        LinkKind::Saved { path, snapshot: saved } => {
+            if saved.is_some_and(|stamp| stamp != snapshot) || editing(state) {
+                return Err("The editor changed during the save. The saved file contains the earlier snapshot.".into());
+            }
             state.history.mark_saved();
             let name = std::path::Path::new(&path)
                 .file_name()
@@ -468,6 +480,11 @@ fn apply(state: &mut EditorState, kind: LinkKind) -> Result<Value, String> {
             json!({})
         }
     };
+    if document {
+        // Keep the document shape compatible with older servers. The save
+        // acknowledgement echoes this stamp before marking history clean.
+        out["_editor_snapshot"] = json!(snapshot);
+    }
     state.prune_selection();
     Ok(out)
 }
@@ -475,8 +492,11 @@ fn apply(state: &mut EditorState, kind: LinkKind) -> Result<Value, String> {
 fn handle_request(state: &mut EditorState, req: LinkRequest, now: f64) -> LinkResponse {
     let tool = req.tool.clone().unwrap_or_else(|| req.kind.name());
     let request = describe_request(&req.kind);
+    let document = matches!(req.kind, LinkKind::Query(strata_core::ops::query::Query::Document));
     let result = apply(state, req.kind);
     let response = match &result {
+        // Do not pretty-print all the archive bytes just to truncate them for the log.
+        Ok(_) if document => format!("Sent a snapshot of {}", state.doc.info.name),
         Ok(v) => clip(serde_json::to_string_pretty(v).unwrap_or_default()),
         Err(e) => e.clone(),
     };
@@ -803,6 +823,31 @@ mod tests {
     }
 
     #[test]
+    fn late_save_does_not_mark_new_edits_or_another_map_saved() {
+        let mut state = EditorState::new(MapDocument::new("First", 32, 32));
+        let saved = |snapshot| LinkKind::Saved { path: "first.SC2Map".into(), snapshot: Some(snapshot) };
+        let doc = request(&mut state, 1, LinkKind::Query(Query::Document));
+        assert_eq!(doc.result["_editor_snapshot"], json!([0, 0]));
+        assert!(serde_json::from_value::<MapDocument>(doc.result).is_ok());
+        assert!(request(&mut state, 2, place(4.0)).ok);
+        assert!(!request(&mut state, 3, saved([0, 0])).ok);
+        assert!(state.history.is_modified());
+        assert!(request(&mut state, 4, saved([0, 1])).ok);
+        assert!(!state.history.is_modified());
+        state.load(MapDocument::new("Second", 32, 32), None);
+        assert!(!request(&mut state, 5, saved([0, 0])).ok);
+        assert!(state.file_name.is_none());
+
+        state.ui.viewport.tools.drag = Some(crate::tools::select::Drag::Region {
+            start: glam::Vec2::ZERO, circle: false,
+        });
+        assert!(!request(&mut state, 6, place(6.0)).ok);
+        assert!(!request(&mut state, 7, LinkKind::Query(Query::Document)).ok);
+        assert!(request(&mut state, 8, LinkKind::Query(Query::Summary)).ok);
+        assert!(!state.history.can_undo());
+    }
+
+    #[test]
     fn requests_apply_as_ai_edits() {
         let mut state = EditorState::new(MapDocument::new("Live", 32, 32));
         let r = request(&mut state, 1, place(4.0));
@@ -847,7 +892,8 @@ mod tests {
                 &mut state,
                 10,
                 LinkKind::Saved {
-                    path: "C:/maps/x.SC2Map".into()
+                    path: "C:/maps/x.SC2Map".into(),
+                    snapshot: None,
                 }
             )
             .ok

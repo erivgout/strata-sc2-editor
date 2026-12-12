@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::Catalog;
-use crate::objects::ObjectLayer;
+use crate::objects::{ObjectKind, ObjectLayer, PlacedObject};
 use crate::regions::{Camera, Region};
 use crate::strings::Strings;
 use crate::terrain::Terrain;
@@ -186,6 +186,9 @@ pub struct MapDocument {
     pub removed_files: BTreeSet<String>,
 }
 
+/// Beginning of the informational note used in place of an imported trigger library.
+pub const EDITOR_TRIGGER_NOTE: &str = "// Strata: this map's triggers were made in the StarCraft II editor";
+
 impl MapDocument {
     /// A fresh, flat map of the given size in cells.
     pub fn new(name: impl Into<String>, width: u32, height: u32) -> Self {
@@ -205,6 +208,98 @@ impl MapDocument {
             dirty: DirtyFlags::all(),
             removed_files: BTreeSet::new(),
         }
+    }
+
+    /// Configure a new, unedited map. Keep the CLI and GUI starting terrain identical.
+    pub fn new_flat(name: impl Into<String>, width: u32, height: u32, base_level: u8, melee: bool) -> Self {
+        let mut doc = Self::new(name, width, height);
+        let level = base_level.min(15);
+        let terrain = &mut doc.terrain;
+        let delta = (level as f32 - terrain.cliff_levels[0] as f32) * crate::terrain::CLIFF_LEVEL_HEIGHT;
+        terrain.cliff_levels.fill(level);
+        for h in &mut terrain.heights {
+            *h += delta;
+        }
+        if !melee {
+            doc.triggers = TriggerLibrary::default();
+        }
+        doc
+    }
+
+    /// Allow room for two town halls and mineral lines inside the eight-cell border.
+    pub const MIN_MELEE_SIZE: u32 = 48;
+
+    /// Seed a fresh two-player map. SC2's melee trigger supplies the actual
+    /// town halls and workers, but without StartLoc points the game ends in a tie.
+    pub fn seed_melee_bases(&mut self) -> Result<(), &'static str> {
+        let [l, b, r, t] = self.info.playable;
+        if r.saturating_sub(l) < 32 || t.saturating_sub(b) < 32 {
+            return Err("Melee bases need a map at least 48 × 48 cells (32 × 32 playable).");
+        }
+        if !self.objects.objects.is_empty() || self.info.players.len() != 2 {
+            return Err("Place starting bases only on a fresh two-player map.");
+        }
+        // Rotate the second base 180 degrees. Town halls and geysers use
+        // half-cell centers, while mineral fields are two cells wide.
+        let inset = |span: u32| (span / 5).max(10) as f32 + 0.5;
+        let offset = glam::vec2(inset(r - l), inset(t - b));
+        let starts = [
+            glam::vec2(l as f32, b as f32) + offset,
+            glam::vec2(r as f32, t as f32) - offset,
+        ];
+        for (i, (player, center)) in self.info.players.iter_mut().zip(starts).enumerate() {
+            let mut point = PlacedObject::new(
+                self.objects.alloc_id(), ObjectKind::Point, crate::known::POINT_START_LOCATION, center.extend(0.0),
+            );
+            point.name = format!("Start Location {}", player.id);
+            self.objects.objects.push(point);
+            player.start_location = Some(center);
+            let sign = if i == 0 { 1.0 } else { -1.0 };
+            let mut resource = |kind: &str, dx: f32, dy: f32| {
+                let pos = center + sign * glam::vec2(dx, dy);
+                let mut unit = PlacedObject::new(self.objects.alloc_id(), ObjectKind::Unit, kind, pos.extend(0.0));
+                unit.player = 0;
+                self.objects.objects.push(unit);
+            };
+            for (n, dy) in [-4., -6., -7., -7., -7., -7., -6., -4.].into_iter().enumerate() {
+                resource("MineralField", n as f32 * 2.0 - 6.5, dy);
+            }
+            for dx in [-7., 7.] {
+                resource("VespeneGeyser", dx, 1.);
+            }
+        }
+        self.dirty.info = true;
+        self.dirty.objects = true;
+        Ok(())
+    }
+
+    /// Initialize the base texture when the selected tileset has a curated family.
+    pub fn set_starting_tileset(&mut self, tileset: &str) {
+        let Some(family) = crate::known::texture_family(tileset) else {
+            self.info.tileset = tileset.to_owned();
+            return;
+        };
+        self.info.tileset = family.tileset.to_owned();
+        if let (Some(layer), Some(base)) = (self.terrain.layers.first_mut(), family.textures.first()) {
+            layer.texture = base.id.to_owned();
+        }
+    }
+
+    /// Editor-authored scripts pass through unchanged. Strata cannot merge new triggers into them.
+    pub fn has_editor_triggers(&self) -> bool {
+        let has = |path: &str| self.passthrough.keys().any(|k| k.eq_ignore_ascii_case(path));
+        (has("Triggers") || has("MapScript.galaxy"))
+            && (!has("Strata/Triggers.json") || self.triggers.custom_script.starts_with(EDITOR_TRIGGER_NOTE))
+    }
+
+    /// The actual SC2 editor script, if this archive contains one. Never used to overwrite a map.
+    pub fn editor_script(&self) -> Option<&[u8]> {
+        if !self.has_editor_triggers() {
+            return None;
+        }
+        self.passthrough.iter()
+            .find(|(path, _)| path.eq_ignore_ascii_case("MapScript.galaxy"))
+            .map(|(_, bytes)| bytes.as_slice())
     }
 
     /// World-space size (1 cell = 1 world unit, as in SC2).

@@ -252,6 +252,10 @@ pub fn show(ui: &mut Ui, state: &mut EditorState) {
             ui.selectable_value(&mut st.tab, RightTab::Script, "Custom script");
         });
         ui.separator();
+        if state.doc.has_editor_triggers() {
+            ui.colored_label(ui.visuals().warn_fg_color,
+                "This map uses StarCraft II editor triggers. Strata preserves them on save and cannot merge new trigger edits into this map.");
+        }
         match state.ui.triggers.tab {
             RightTab::Editor => editor_ui(ui, state),
             RightTab::Script => custom_script_ui(ui, state),
@@ -263,7 +267,66 @@ pub fn show(ui: &mut Ui, state: &mut EditorState) {
 // Tree
 // ---------------------------------------------------------------------------
 
+/// Fully editable examples, built from the same calls as the function picker.
+#[derive(Clone, Copy)]
+enum Starter {
+    Welcome,
+    Reminder,
+    Wave,
+}
+
+impl Starter {
+    const ALL: [Self; 3] = [Self::Welcome, Self::Reminder, Self::Wave];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Welcome => "Welcome message",
+            Self::Reminder => "Delayed reminder",
+            Self::Wave => "Recurring wave",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Welcome => "Show a message to all players when the map starts.",
+            Self::Reminder => "Show a reminder after 5 seconds of game time.",
+            Self::Wave => "Spawn 3 Marines at map center every 30 seconds.",
+        }
+    }
+
+    fn make(self, doc: &MapDocument, id: TriggerId, name: String) -> Trigger {
+        let mut t = Trigger::new(id, name);
+        let event = match self {
+            Self::Welcome => "TriggerAddEventMapInit",
+            Self::Reminder => "TriggerAddEventTimeElapsed",
+            Self::Wave => "TriggerAddEventTimePeriodic",
+        };
+        let mut event = trigger_lib::get(event).expect("built-in event").new_call();
+        let action = match self {
+            Self::Welcome | Self::Reminder => {
+                let mut action = trigger_lib::get("UIDisplayMessage").expect("message action").new_call();
+                let message = if matches!(self, Self::Welcome) { "Welcome!" } else { "Get ready!" };
+                action.args[2] = Expr::Literal(Literal::String(message.into()));
+                action
+            }
+            Self::Wave => {
+                event.args[0] = Expr::fixed(30.0);
+                let mut action = trigger_lib::get("UnitCreate").expect("unit action").new_call();
+                let center = doc.world_size() * 0.5;
+                action.args[0] = Expr::int(3);
+                action.args[1] = Expr::Literal(Literal::String("Marine".into()));
+                action.args[4] = Expr::call("Point", vec![Expr::fixed(center.x.into()), Expr::fixed(center.y.into())]);
+                action
+            }
+        };
+        t.events.push(event);
+        t.actions.push(Stmt::Call(action));
+        t
+    }
+}
+
 enum TreeAction {
+    Starter(Starter),
     Select(TriggerId),
     SelectVar(usize),
     StartRename(TriggerId),
@@ -305,14 +368,22 @@ fn subtree_matches(item: &TriggerItem, filter: &str) -> bool {
 
 fn tree_ui(ui: &mut Ui, state: &mut EditorState, out: &mut Vec<TreeAction>) {
     let tk = theme::tokens(ui.ctx());
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button("New trigger").on_hover_text("Add a trigger after the selection").clicked() {
             out.push(TreeAction::NewTrigger);
         }
-        if ui.button("New folder").clicked() {
-            out.push(TreeAction::NewFolder);
-        }
+        ui.menu_button("Templates", |ui| {
+            for starter in Starter::ALL {
+                if ui.button(starter.name()).on_hover_text(starter.description()).clicked() {
+                    out.push(TreeAction::Starter(starter));
+                    ui.close();
+                }
+            }
+        });
         ui.menu_button("More", |ui| {
+            if ui.button("New folder").clicked() {
+                out.push(TreeAction::NewFolder);
+            }
             if ui.button("New function").on_hover_text("A reusable action or value function").clicked() {
                 out.push(TreeAction::NewFunction);
             }
@@ -322,9 +393,16 @@ fn tree_ui(ui: &mut Ui, state: &mut EditorState, out: &mut Vec<TreeAction>) {
         });
     });
     let st = &mut state.ui.triggers;
-    let filter_resp = ui.add(
-        egui::TextEdit::singleline(&mut st.filter).hint_text("Filter triggers").desired_width(f32::INFINITY).id_salt("trigger-filter"),
-    );
+    let filter_resp = ui.horizontal(|ui| {
+        // Include the text field's internal margins; any horizontal overflow
+        // becomes the resizable tree's new minimum width on the next frame.
+        let w = (ui.available_width() - 72.0).max(60.0);
+        let r = ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Filter triggers").desired_width(w).id_salt("trigger-filter"));
+        if ui.add_enabled(!st.filter.is_empty(), egui::Button::new("Clear")).clicked() {
+            st.filter.clear();
+        }
+        r
+    }).inner;
     if st.focus_filter {
         filter_resp.request_focus();
         st.focus_filter = false;
@@ -336,10 +414,9 @@ fn tree_ui(ui: &mut Ui, state: &mut EditorState, out: &mut Vec<TreeAction>) {
     let mut rows: Vec<Row> = Vec::new();
     egui::ScrollArea::vertical().id_salt("trigger-tree-scroll").auto_shrink([false, false]).show(ui, |ui| {
         if lib.items.is_empty() {
-            ui.label(RichText::new("No triggers yet. Triggers run actions when events happen in the game.").color(tk.text_dim));
-            if ui.button("New trigger").clicked() {
-                out.push(TreeAction::NewTrigger);
-            }
+            ui.label(RichText::new("No triggers yet. Start with a template or create a blank trigger.").color(tk.text_dim));
+        } else if !lib.items.iter().any(|item| subtree_matches(item, &filter)) {
+            ui.label(RichText::new("No triggers match this filter.").color(tk.text_dim));
         }
         tree_items(ui, &tk, state, &lib.items, 0, None, &filter, &mut rows, out);
 
@@ -572,6 +649,25 @@ fn tree_items(
     }
 }
 
+/// Reveal an item from the Problems panel, even if a filter, a collapsed
+/// folder or the custom script tab had hidden it.
+pub fn reveal(state: &mut EditorState, name: &str) {
+    let lib = &state.doc.triggers;
+    let id = lib.triggers().into_iter().find(|t| t.name == name).map(|t| t.id)
+        .or_else(|| lib.functions.iter().find(|f| f.name == name).map(|f| f.id));
+    let st = &mut state.ui.triggers;
+    st.tab = if id.is_none() && name == "Custom script" { RightTab::Script } else { RightTab::Editor };
+    st.selected_var = None;
+    st.filter.clear();
+    st.picker = None;
+    state.selection.trigger = id;
+    let mut parent = id;
+    while let Some((Some(folder), _)) = parent.and_then(|i| lib.locate(i)) {
+        st.collapsed_tree.remove(&folder);
+        parent = Some(folder);
+    }
+}
+
 /// Paint one tree row and return its response. `open` is `Some` for folders.
 #[allow(clippy::too_many_arguments)]
 fn tree_row(
@@ -735,13 +831,21 @@ fn apply_tree_actions(ctx: &egui::Context, state: &mut EditorState, actions: Vec
                 None => (None, lib.items.len()),
             }
         };
+        if matches!(a, TreeAction::NewFolder | TreeAction::NewTrigger | TreeAction::Starter(_) | TreeAction::NewFunction | TreeAction::NewVariable) {
+            state.ui.triggers.filter.clear();
+            state.ui.triggers.tab = RightTab::Editor;
+            state.ui.triggers.picker = None;
+            state.ui.triggers.cursor = None;
+        }
         match a {
             TreeAction::Select(id) => {
+                state.ui.triggers.tab = RightTab::Editor;
                 state.selection.trigger = Some(id);
                 state.ui.triggers.selected_var = None;
                 state.ui.triggers.focus = Focus::Tree;
             }
             TreeAction::SelectVar(i) => {
+                state.ui.triggers.tab = RightTab::Editor;
                 state.ui.triggers.selected_var = Some(i);
                 state.ui.triggers.focus = Focus::Tree;
             }
@@ -769,16 +873,20 @@ fn apply_tree_actions(ctx: &egui::Context, state: &mut EditorState, actions: Vec
                     commit(state, label, lib, None, None);
                 }
             }
-            TreeAction::NewTrigger | TreeAction::NewFolder => {
-                let folder = matches!(a, TreeAction::NewFolder);
+            TreeAction::NewTrigger | TreeAction::NewFolder | TreeAction::Starter(_) => {
                 let id = lib.alloc_id();
-                let name = lib.unique_name(if folder { "New folder" } else { "New trigger" });
-                let item = if folder {
-                    TriggerItem::Folder { id, name: name.clone(), children: vec![] }
-                } else {
-                    TriggerItem::Trigger(Trigger::new(id, name.clone()))
+                let name = lib.unique_name(match a {
+                    TreeAction::NewFolder => "New folder",
+                    TreeAction::Starter(s) => s.name(),
+                    _ => "New trigger",
+                });
+                let item = match a {
+                    TreeAction::NewFolder => TriggerItem::Folder { id, name: name.clone(), children: vec![] },
+                    TreeAction::Starter(s) => TriggerItem::Trigger(s.make(&state.doc, id, name.clone())),
+                    _ => TriggerItem::Trigger(Trigger::new(id, name.clone())),
                 };
                 let (f, i) = place(&lib, state.selection.trigger);
+                if let Some(parent) = f { state.ui.triggers.collapsed_tree.remove(&parent); }
                 lib.insert(f, i, item);
                 commit(state, format!("Create {name}"), lib, None, None);
                 state.selection.trigger = Some(id);
@@ -1083,7 +1191,19 @@ fn editor_ui(ui: &mut Ui, state: &mut EditorState) {
         return;
     }
     let Some(id) = state.selection.trigger else {
-        empty_state(ui, &tk, "Select a trigger on the left, or create one with New trigger.");
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Build a trigger");
+            hint(ui, &tk, "An event starts the trigger. Conditions decide whether its actions run. Select a trigger or start with an editable example.");
+            ui.add_space(6.0);
+            for starter in Starter::ALL {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(starter.name()).clicked() {
+                        apply_tree_actions(ui.ctx(), state, vec![TreeAction::Starter(starter)]);
+                    }
+                    hint(ui, &tk, starter.description());
+                });
+            }
+        });
         return;
     };
     let lib = &state.doc.triggers;
@@ -1260,6 +1380,12 @@ fn editor_ui(ui: &mut Ui, state: &mut EditorState) {
             }
             continue;
         }
+        if let (LineRef::Param(usize::MAX), Work::Function(f)) = (&line, &mut work) {
+            let n = f.params.len() + 1;
+            f.params.push(Variable::new(format!("Parameter {n}"), GalaxyType::Int));
+            label = Some("Add parameter".into());
+            continue;
+        }
         if let LineRef::Local(usize::MAX) = line {
             let n = work.locals().len() + 1;
             work.locals().push(Variable::new(format!("Local {n}"), GalaxyType::Int));
@@ -1328,24 +1454,17 @@ fn editor_ui(ui: &mut Ui, state: &mut EditorState) {
     }
 }
 
-fn empty_state(ui: &mut Ui, tk: &Tokens, text: &str) {
-    ui.add_space(24.0);
-    ui.vertical_centered(|ui| {
-        ui.label(RichText::new(text).color(tk.text_dim));
-    });
-}
-
 /// Name, flags and comment. Returns true if "Show script" was clicked.
 fn header_ui(ui: &mut Ui, cx: &mut Cx, work: &mut Work, problems: &[String]) -> bool {
     let tk = cx.tk;
     let mut reveal = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let (name, id_salt) = match work {
             Work::Trigger(t) => (&mut t.name, "name"),
             Work::Function(f) => (&mut f.name, "fname"),
         };
         let r =
-            ui.add(egui::TextEdit::singleline(name).font(FontId::proportional(16.0)).desired_width(260.0).id(Id::new((id_salt, cx.item))));
+            ui.add(egui::TextEdit::singleline(name).font(FontId::proportional(16.0)).desired_width(ui.available_width().clamp(90.0, 260.0)).id(Id::new((id_salt, cx.item))));
         if r.changed() {
             cx.coalesce = Some(r.id);
             cx.label = Some("Rename".into());
@@ -1414,12 +1533,21 @@ fn section_header(ui: &mut Ui, cx: &mut Cx, title: &str, count: usize, add: Opti
         if count > 0 {
             ui.label(RichText::new(count.to_string()).color(cx.tk.text_dim).small());
         }
-        let r = ui.small_button("Add").on_hover_text("Add a line (Ctrl+Enter)");
+        let caption = match title {
+            "Events" => "Add event",
+            "Conditions" => "Add condition",
+            "Actions" => "Add action",
+            "Parameters" => "Add parameter",
+            _ => "Add local",
+        };
+        let r = ui.small_button(caption).on_hover_text("Insert a new line in this section");
         if r.clicked() {
             if let Some((p, at)) = add {
                 cx.open_picker = Some((p, at, r.rect.left_bottom()));
             } else if add_local {
                 cx.ops.push((LineRef::Local(usize::MAX), LineOp::Duplicate));
+            } else {
+                cx.ops.push((LineRef::Param(usize::MAX), LineOp::Duplicate));
             }
         }
     });
@@ -1436,7 +1564,15 @@ fn body_ui(ui: &mut Ui, cx: &mut Cx, work: &mut Work) {
         Work::Trigger(t) => {
             section_header(ui, cx, "Events", t.events.len(), Some((Purpose::Event, InsertAt::Event(t.events.len()))), false);
             if t.events.is_empty() {
-                hint(ui, &tk, "No events. This trigger only runs when another trigger runs it.");
+                ui.horizontal_wrapped(|ui| {
+                    hint(ui, &tk, "Run on");
+                    for (label, name) in [("Map start", "TriggerAddEventMapInit"), ("Timer", "TriggerAddEventTimeElapsed"), ("Repeat", "TriggerAddEventTimePeriodic")] {
+                        if ui.small_button(label).clicked() {
+                            t.events.push(trigger_lib::get(name).expect("built-in event").new_call());
+                            cx.label = Some(format!("Add event · {label}"));
+                        }
+                    }
+                });
             }
             for (i, e) in t.events.iter_mut().enumerate() {
                 line_frame(ui, cx, LineRef::Event(i), 0, |ui, cx| {
@@ -1465,17 +1601,8 @@ fn body_ui(ui: &mut Ui, cx: &mut Cx, work: &mut Work) {
             if f.params.is_empty() {
                 hint(ui, &tk, "No parameters.");
             }
-            let mut add = false;
             for (i, p) in f.params.iter_mut().enumerate() {
                 line_frame(ui, cx, LineRef::Param(i), 0, |ui, cx| variable_row(ui, cx, p, Id::new((item, "param", i)), false));
-            }
-            if ui.small_button("Add parameter").clicked() {
-                add = true;
-            }
-            if add {
-                let n = f.params.len() + 1;
-                f.params.push(Variable::new(format!("Parameter {n}"), GalaxyType::Int));
-                cx.label = Some("Add parameter".into());
             }
         }
     }
@@ -3260,6 +3387,58 @@ mod tests {
         t.actions.push(Stmt::If { cond: Expr::unset(), then: vec![Stmt::Break, Stmt::Continue], otherwise: vec![] });
         t.actions.push(Stmt::Return);
         Work::Trigger(t)
+    }
+
+    #[test]
+    fn problems_reveal_filtered_triggers_and_start_placement() {
+        use strata_core::validate::Target;
+        let mut doc = MapDocument::new("Problems", 32, 32);
+        let child = doc.triggers.items.remove(0);
+        let id = child.id();
+        let folder = doc.triggers.alloc_id();
+        doc.triggers.items.push(TriggerItem::Folder { id: folder, name: "Group".into(), children: vec![child] });
+        let mut state = EditorState::new(doc);
+        state.ui.triggers.tab = RightTab::Script;
+        state.ui.triggers.filter = "hidden".into();
+        state.ui.triggers.collapsed_tree.insert(folder);
+        crate::panels::problems::navigate(&mut state, &Target::Trigger("Melee Initialization".into()));
+        assert_eq!(state.selection.trigger, Some(id));
+        assert!(state.ui.triggers.filter.is_empty());
+        assert!(!state.ui.triggers.collapsed_tree.contains(&folder));
+        assert_eq!(state.ui.triggers.tab, RightTab::Editor);
+        crate::panels::problems::navigate(&mut state, &Target::StartLocations);
+        assert_eq!(state.mode, crate::state::Mode::Points);
+        assert_eq!(state.ui.viewport.tools.settings.point_type, "StartLoc");
+        assert!(!state.history.can_undo());
+    }
+
+    #[test]
+    fn starter_templates_open_and_compile_as_one_undoable_edit() {
+        let ctx = egui::Context::default();
+        for starter in Starter::ALL {
+            let mut state = EditorState::new(MapDocument::new_flat("Custom", 64, 48, 2, false));
+            state.ui.triggers.filter = "hidden".into();
+            state.ui.triggers.tab = RightTab::Script;
+            apply_tree_actions(&ctx, &mut state, vec![TreeAction::Starter(starter)]);
+            let id = state.selection.trigger.unwrap();
+            assert_eq!(state.ui.triggers.tab, RightTab::Editor);
+            assert!(state.ui.triggers.filter.is_empty());
+            assert_eq!(state.doc.triggers.trigger(id).unwrap().events.len(), 1);
+            let issues = strata_core::triggers::check(&state.doc.triggers);
+            assert!(issues.is_empty(), "{issues:?}");
+            let script = galaxy::generate(&state.doc);
+            let expected = match starter {
+                Starter::Welcome => "StringToText(\"Welcome!\")",
+                Starter::Reminder => "TriggerAddEventTimeElapsed(",
+                Starter::Wave => "UnitCreate(3, \"Marine\", 0, 1, Point(32.0, 24.0), 270.0)",
+            };
+            assert!(script.contains(expected), "{script}");
+            state.undo();
+            assert!(state.doc.triggers.items.is_empty());
+            assert!(state.selection.trigger.is_none());
+            state.redo();
+            assert_eq!(galaxy::generate(&state.doc), script);
+        }
     }
 
     #[test]

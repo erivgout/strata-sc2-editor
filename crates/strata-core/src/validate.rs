@@ -10,6 +10,7 @@ use crate::catalog_schema::{self, FieldType};
 use crate::document::MapDocument;
 use crate::objects::{ObjectId, ObjectKind};
 use crate::strings::DEFAULT_LOCALE;
+use crate::triggers::{Expr, Literal, Stmt};
 use crate::PlayerControl;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -23,6 +24,7 @@ pub enum Severity {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Target {
     Map,
+    StartLocations,
     Object(ObjectId),
     Region(ObjectId),
     Trigger(String),
@@ -137,7 +139,10 @@ pub fn validate_with(doc: &MapDocument, base: Option<&BaseCatalog>) -> Vec<Probl
                 Target::Map,
             );
         }
-        if p.id == 0 || p.id > 15 {
+        if p.id == 0 && p.control != PlayerControl::Neutral {
+            push(Severity::Error, "Player slot 0 is reserved for Neutral.".into(), Target::Map);
+        }
+        if p.id > 15 {
             push(
                 Severity::Error,
                 format!("Player slot id {} is out of range; use 1 to 15.", p.id),
@@ -145,12 +150,12 @@ pub fn validate_with(doc: &MapDocument, base: Option<&BaseCatalog>) -> Vec<Probl
             );
         }
     }
-    if doc.info.players.len() > 15 {
+    let slots = doc.info.players.iter().filter(|p| p.id != 0).count();
+    if slots > 15 {
         push(
             Severity::Error,
             format!(
-                "The map has {} player slots; SC2 allows at most 15.",
-                doc.info.players.len()
+                "The map has {slots} player slots. SC2 allows at most 15 plus Neutral."
             ),
             Target::Map,
         );
@@ -179,7 +184,7 @@ pub fn validate_with(doc: &MapDocument, base: Option<&BaseCatalog>) -> Vec<Probl
         } else {
             format!("{slots} player slots but only {starts} start location{}. Place one for each player.", plural(starts))
         };
-        push(Severity::Warning, msg, Target::Map);
+        push(Severity::Warning, msg, Target::StartLocations);
     }
     for p in &doc.info.players {
         if let Some(s) = p.start_location {
@@ -206,7 +211,8 @@ pub fn validate_with(doc: &MapDocument, base: Option<&BaseCatalog>) -> Vec<Probl
         let outside = p.x < 0.0 || p.y < 0.0 || p.x > w || p.y > h;
         if outside {
             push(
-                Severity::Error,
+                // Border scenery can extend into the map from an off-map pivot.
+                if o.kind == ObjectKind::Doodad { Severity::Warning } else { Severity::Error },
                 format!("{} is outside the map.", o.display_name()),
                 Target::Object(o.id),
             );
@@ -281,6 +287,18 @@ pub fn validate_with(doc: &MapDocument, base: Option<&BaseCatalog>) -> Vec<Probl
     }
 
     // Triggers.
+    if doc.has_editor_triggers() {
+        let lib = &doc.triggers;
+        let edited = !lib.items.is_empty() || !lib.variables.is_empty() || !lib.functions.is_empty()
+            || (doc.dirty.triggers && !lib.custom_script.starts_with(crate::document::EDITOR_TRIGGER_NOTE));
+        if edited {
+            push(
+                Severity::Error,
+                "Strata cannot merge trigger edits into a StarCraft II editor script. Save a .strata.json project to keep the draft, or undo the trigger edits before saving the map.".into(),
+                Target::Trigger("Custom script".into()),
+            );
+        }
+    }
     let mut seen = HashSet::new();
     for t in doc.triggers.triggers() {
         let id = crate::galaxy::ident(&t.name);
@@ -303,6 +321,25 @@ pub fn validate_with(doc: &MapDocument, base: Option<&BaseCatalog>) -> Vec<Probl
         }
     }
 
+    let placed: HashSet<&str> = doc.objects.objects.iter()
+        .filter(|o| matches!(o.kind, ObjectKind::Unit | ObjectKind::Point))
+        .map(|o| o.name.as_str())
+        .chain(doc.regions.iter().map(|r| r.name.as_str()))
+        .chain(doc.cameras.iter().map(|c| c.name.as_str()))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let mut missing = HashSet::new();
+    visit_trigger_expressions(doc, |owner, e| {
+        if let Expr::Placed(name) = e {
+            if !placed.contains(name.as_str()) && missing.insert((owner.to_owned(), name.clone())) {
+                push(
+                    Severity::Warning,
+                    format!("{owner} refers to \"{name}\", but no point, unit, region or camera has that name."),
+                    Target::Trigger(owner.to_owned()),
+                );
+            }
+        }
+    });
     for (name, message) in crate::triggers::check(&doc.triggers) {
         push(Severity::Warning, format!("{name}: {message}"), Target::Trigger(name));
     }
@@ -481,6 +518,9 @@ impl<'a> References<'a> {
 
     /// Why the check was limited, when the map has data that needed it.
     fn coverage_note(&self) -> Option<String> {
+        if self.base.is_some() && self.doc.data.entries.iter().any(|e| e.kind() == CatalogKind::Other) {
+            return Some("Some catalogs in this map are outside Strata's game data index. References to those catalogs could not be verified.".into());
+        }
         if self.base.is_some() || self.doc.data.entries.is_empty() {
             return None;
         }
@@ -499,7 +539,9 @@ impl<'a> References<'a> {
     /// otherwise why it's missing, e.g. "isn't in the map or the game's data".
     fn missing(&self, kind: CatalogKind, id: &str) -> Option<String> {
         let base = self.base?;
-        if id.is_empty() || is_token(id) || base.find(kind, id).is_some() {
+        // BaseCatalog deliberately skips unmodeled files such as SoundData
+        // and ValidatorData. An index miss there tells us nothing.
+        if kind == CatalogKind::Other || id.is_empty() || is_token(id) || base.find(kind, id).is_some() {
             return None;
         }
         let cat = &self.doc.data;
@@ -547,7 +589,7 @@ fn check_catalog(doc: &MapDocument, refs: &References, out: &mut Vec<Problem>) {
         class: e.class().to_owned(),
         id: e.id().to_owned(),
     };
-    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    let mut seen = HashMap::new();
     let mut by_kind: BTreeMap<CatalogKind, Vec<&str>> = BTreeMap::new();
     for e in &cat.entries {
         by_kind.entry(e.kind()).or_default().push(e.id());
@@ -562,10 +604,15 @@ fn check_catalog(doc: &MapDocument, refs: &References, out: &mut Vec<Problem>) {
             });
             continue;
         }
-        if !seen.insert((class, id)) {
+        if let Some(previous) = seen.insert((class, id), &e.node) {
+            let identical = previous == &e.node;
             out.push(Problem {
-                severity: Severity::Error,
-                message: format!("Two {class} entries are named \"{id}\". Only one of them takes effect; rename or delete the other."),
+                severity: if identical { Severity::Info } else { Severity::Error },
+                message: if identical {
+                    format!("Two {class} entries are named \"{id}\" and have identical definitions.")
+                } else {
+                    format!("Two {class} entries are named \"{id}\" with different definitions. Check both before editing.")
+                },
                 target: target(e),
             });
         }
@@ -661,6 +708,45 @@ fn check_catalog(doc: &MapDocument, refs: &References, out: &mut Vec<Problem>) {
     }
 }
 
+/// Visit expressions that can reach the generated script, including nested blocks and calls.
+fn visit_trigger_expressions(doc: &MapDocument, mut visit: impl FnMut(&str, &Expr)) {
+    fn body(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
+        for stmt in stmts {
+            if matches!(stmt, Stmt::Disabled(_)) {
+                continue;
+            }
+            for e in stmt.exprs() {
+                e.walk(f);
+            }
+            for child in stmt.children() {
+                body(child, f);
+            }
+        }
+    }
+    for v in &doc.triggers.variables {
+        if let Some(e) = &v.initial {
+            e.walk(&mut |e| visit(&v.name, e));
+        }
+    }
+    for t in doc.triggers.triggers().into_iter().filter(|t| t.enabled) {
+        let mut f = |e: &Expr| visit(&t.name, e);
+        for e in t.locals.iter().filter_map(|v| v.initial.as_ref())
+            .chain(t.events.iter().flat_map(|event| &event.args))
+            .chain(&t.conditions)
+        {
+            e.walk(&mut f);
+        }
+        body(&t.actions, &mut f);
+    }
+    for func in &doc.triggers.functions {
+        let mut f = |e: &Expr| visit(&func.name, e);
+        for e in func.locals.iter().filter_map(|v| v.initial.as_ref()) {
+            e.walk(&mut f);
+        }
+        body(&func.actions, &mut f);
+    }
+}
+
 /// Text keys the map refers to, with what refers to them.
 pub fn referenced_strings(doc: &MapDocument) -> Vec<(String, String)> {
     let mut out = vec![("DocInfo/Name".to_owned(), "Map name".to_owned())];
@@ -679,6 +765,11 @@ pub fn referenced_strings(doc: &MapDocument) -> Vec<(String, String)> {
             ));
         }
     }
+    visit_trigger_expressions(doc, |owner, e| {
+        if let Expr::Literal(Literal::Text(key)) = e {
+            out.push((key.clone(), format!("Trigger {owner}")));
+        }
+    });
     out
 }
 
@@ -711,9 +802,9 @@ fn check_strings(doc: &MapDocument, out: &mut Vec<Problem>) {
                 Severity::Warning
             },
             message: if generated {
-                format!("{why} has no text ({key}), so the game shows the raw key. Add it in Text.")
+                format!("{why} has no local text ({key}). If no dependency supplies it, add it in Text.")
             } else {
-                format!("{why} uses text {key}, which does not exist. Add it in Text.")
+                format!("{why} uses text {key}, which is missing from the map. Check its dependencies or add it in Text.")
             },
             target: Target::String(key),
         });
@@ -853,7 +944,7 @@ mod tests {
             .push(CatalogEntry::new("UnitData", "CUnit", "Marine", None));
         let p = validate(&doc);
         assert!(has(&p, "DocInfo/Name"));
-        assert!(has(&p, "Unit/Description/Missing, which does not exist"));
+        assert!(has(&p, "Unit/Description/Missing, which is missing from the map"));
         assert!(has(&p, "Unit/Name/MyMarine"));
         assert!(!has(&p, "Unit/Name/Marine)"));
         assert!(p.windows(2).all(|w| w[0].severity <= w[1].severity));
@@ -901,6 +992,26 @@ mod tests {
         let mine = PlacedObject::new(ObjectId(53), ObjectKind::Unit, "MyMarine", glam::Vec3::new(16.0, 12.0, 0.0));
         doc.objects.objects.extend([u, d, d2, mine]);
         doc
+    }
+
+    #[test]
+    fn imported_unsupported_catalogs_and_identical_records_are_not_missing_references() {
+        let mut doc = MapDocument::new("Imported", 64, 64);
+        let sound = CatalogEntry::new("SoundData", "CSound", "MapSound", Some("Spell"));
+        let mut unit = CatalogEntry::new("unitdata", "CUnit", "Scout", Some("Marine"));
+        unit.set_field("LifeMax", "70");
+        doc.data.entries = vec![sound, unit.clone(), unit];
+        doc.objects.objects.push(PlacedObject::new(
+            ObjectId(1), ObjectKind::Doodad, "AgriaRock", glam::vec3(20.0, -0.3, 0.0),
+        ));
+        let p = validate_with(&doc, Some(&game()));
+        assert!(!p.iter().any(|p| p.severity == Severity::Error), "{p:?}");
+        assert!(has(&p, "identical definitions"));
+        assert!(has(&p, "outside Strata's game data index"));
+        assert!(has(&p, "outside the map"));
+        doc.data.entries[2].set_field("LifeMax", "80");
+        let p = validate_with(&doc, Some(&game()));
+        assert!(p.iter().any(|p| p.severity == Severity::Error && p.message.contains("different definitions")));
     }
 
     #[test]

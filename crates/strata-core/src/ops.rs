@@ -47,6 +47,18 @@ pub const HEIGHT_RANGE: (f32, f32) = (-16.0, 64.0);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
+    /// Apply the entire sequence to a staging document before committing.
+    Batch { label: String, steps: Vec<Op> },
+    /// Append to the lists of an existing trigger without replacing its other fields.
+    ExtendTrigger {
+        name: String,
+        events: Vec<crate::triggers::Call>,
+        conditions: Vec<Expr>,
+        actions: Vec<crate::triggers::Stmt>,
+        locals: Vec<Variable>,
+    },
+    /// Uniform pass over the rectangle bounded by two grid intersections.
+    FillTerrain { tool: BrushTool, rect: [u32; 4], strength: f32 },
     /// Brush dabs along a path of world-space points.
     Brush {
         tool: BrushTool,
@@ -455,6 +467,63 @@ fn check_trigger(doc: &MapDocument, t: &Trigger, replacing: Option<&str>) -> Res
     Ok(())
 }
 
+fn check_brush(doc: &MapDocument, tool: BrushTool, strength: f32) -> Result<(), OpError> {
+    if let BrushTool::Pathing { flags, .. } = tool {
+        if flags & !crate::terrain::pathing::UNWALKABLE != 0 {
+            return invalid("only the unwalkable pathing flag can be saved to .SC2Map files today");
+        }
+    }
+    if !(0.0..=1.0).contains(&strength) {
+        return invalid("strength must be a number between 0 and 1");
+    }
+    match tool {
+        BrushTool::Paint { layer } | BrushTool::Erase { layer }
+            if layer >= doc.terrain.layers.len() =>
+        {
+            return invalid(format!(
+                "texture layer {layer} does not exist; this map has layers 0..={} ({}). Add one with add_texture_layer",
+                doc.terrain.layers.len().saturating_sub(1),
+                doc.terrain.layers.iter().map(|l| l.texture.as_str()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        BrushTool::Cliff { level } if level > 15 => {
+            return invalid(format!("cliff level must be 0..=15, got {level}"));
+        }
+        BrushTool::Flatten { target }
+            if !(HEIGHT_RANGE.0..=HEIGHT_RANGE.1).contains(&target) =>
+        {
+            return invalid(format!(
+                "flatten target must be {}..={}, got {target}",
+                HEIGHT_RANGE.0, HEIGHT_RANGE.1
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub const MAX_BATCH_STEPS: usize = 32;
+
+/// Use one staging pass for previews and commits. A failed step may already
+/// have allocated ids or dirtied components, so undo alone is insufficient.
+fn stage(doc: &MapDocument, steps: Vec<Op>) -> Result<(MapDocument, Vec<Edit>, Vec<Value>), OpError> {
+    if steps.is_empty() || steps.len() > MAX_BATCH_STEPS {
+        return invalid(format!("expected 1..={MAX_BATCH_STEPS} edit steps"));
+    }
+    let mut staged = doc.clone();
+    let mut edits = Vec::with_capacity(steps.len());
+    let mut results = Vec::with_capacity(steps.len());
+    for (i, step) in steps.into_iter().enumerate() {
+        if matches!(step, Op::Batch { .. }) {
+            return invalid(format!("steps[{i}]: batches cannot be nested"));
+        }
+        let change = step.run(&mut staged).map_err(|e| OpError::Invalid(format!("steps[{i}]: {e}")))?;
+        results.push(link::op_output(&change.label, change.result));
+        edits.push(change.edit);
+    }
+    Ok((staged, edits, results))
+}
+
 impl Op {
     /// Short machine name of the op, e.g. "place_object".
     pub fn name(&self) -> String {
@@ -473,6 +542,36 @@ impl Op {
             })
         };
         match self {
+            Op::Batch { label, steps } => {
+                check_name("batch", &label)?;
+                let (staged, edits, results) = stage(doc, steps)?;
+                *doc = staged;
+                ok(label, Edit::Batch(edits), json!({"steps": results}))
+            }
+            Op::ExtendTrigger { name, events, conditions, actions, locals } => {
+                if events.is_empty() && conditions.is_empty() && actions.is_empty() && locals.is_empty() {
+                    return invalid("provide events, conditions, actions or locals to append");
+                }
+                let mut trigger = doc.triggers.triggers().into_iter().find(|t| t.name == name)
+                    .ok_or_else(|| OpError::NotFound(format!("trigger \"{name}\"")))?.clone();
+                trigger.events.extend(events);
+                trigger.conditions.extend(conditions);
+                trigger.actions.extend(actions);
+                trigger.locals.extend(locals);
+                Op::UpdateTrigger { name, trigger }.run(doc)
+            }
+            Op::FillTerrain { tool, rect, strength } => {
+                check_brush(doc, tool, strength)?;
+                let [x0, y0, x1, y1] = rect;
+                if x0 >= x1 || y0 >= y1 || x1 > doc.terrain.width || y1 > doc.terrain.height {
+                    return invalid(format!("rect must be [left, bottom, right, top] enclosing at least one cell inside the {}x{} map", doc.terrain.width, doc.terrain.height));
+                }
+                let mut stroke = Stroke::begin(&doc.terrain, Brush { tool, strength, ..Brush::default() });
+                stroke.fill(&mut doc.terrain, rect);
+                let edit = stroke.finish(&doc.terrain).ok_or_else(|| OpError::Invalid("rectangle changed nothing; the terrain may already match".into()))?;
+                doc.dirty.terrain = true;
+                ok(format!("{} in rectangle", tool.label()), edit, json!({"rect":rect,"cells":(x1-x0)*(y1-y0)}))
+            }
             Op::Brush {
                 tool,
                 points,
@@ -481,19 +580,12 @@ impl Op {
                 shape,
                 falloff,
             } => {
-                if let BrushTool::Pathing { flags, .. } = tool {
-                    if flags & !crate::terrain::pathing::UNWALKABLE != 0 {
-                        return invalid("only the unwalkable pathing flag can be saved to .SC2Map files today");
-                    }
-                }
+                check_brush(doc, tool, strength)?;
                 if points.is_empty() {
                     return invalid("brush needs at least one point, e.g. points [[32, 32]]");
                 }
                 if !(0.5..=64.0).contains(&radius) {
                     return invalid(format!("radius must be between 0.5 and 64, got {radius}"));
-                }
-                if !strength.is_finite() {
-                    return invalid("strength must be a number between 0 and 1");
                 }
                 if points
                     .iter()
@@ -501,35 +593,12 @@ impl Op {
                 {
                     return invalid("every brush point must be two finite numbers [x, y]");
                 }
-                match tool {
-                    BrushTool::Paint { layer } | BrushTool::Erase { layer }
-                        if layer >= doc.terrain.layers.len() =>
-                    {
-                        return invalid(format!(
-                            "texture layer {layer} does not exist; this map has layers 0..={} ({}). Add one with add_texture_layer",
-                            doc.terrain.layers.len().saturating_sub(1),
-                            doc.terrain.layers.iter().map(|l| l.texture.as_str()).collect::<Vec<_>>().join(", ")
-                        ));
-                    }
-                    BrushTool::Cliff { level } if level > 15 => {
-                        return invalid(format!("cliff level must be 0..=15, got {level}"));
-                    }
-                    BrushTool::Flatten { target }
-                        if !(HEIGHT_RANGE.0..=HEIGHT_RANGE.1).contains(&target) =>
-                    {
-                        return invalid(format!(
-                            "flatten target must be {}..={}, got {target}",
-                            HEIGHT_RANGE.0, HEIGHT_RANGE.1
-                        ));
-                    }
-                    _ => {}
-                }
                 let brush = Brush {
                     tool,
                     shape,
                     falloff,
                     radius,
-                    strength: strength.clamp(0.0, 1.0),
+                    strength,
                 };
                 let mut stroke = Stroke::begin(&doc.terrain, brush);
                 for p in &points {
@@ -586,6 +655,7 @@ impl Op {
                     after: Some(after),
                 };
                 edit.apply(doc, true);
+                let edit = edit.sync_player_starts(doc);
                 ok(label, edit, json!({"id": id}))
             }
             Op::SetObjectProperty {
@@ -642,6 +712,7 @@ impl Op {
                     after: Some(after),
                 };
                 edit.apply(doc, true);
+                let edit = edit.sync_player_starts(doc);
                 ok(label, edit, json!({"id": id}))
             }
             Op::DeleteObjects { ids } => {
@@ -670,6 +741,7 @@ impl Op {
                 let n = edits.len();
                 let edit = Edit::Batch(edits);
                 edit.apply(doc, true);
+                let edit = edit.sync_player_starts(doc);
                 let label = if n == 1 {
                     "Delete 1 object".to_owned()
                 } else {
@@ -1122,6 +1194,25 @@ impl Op {
                         return invalid(format!("team must be 1..={MAX_PLAYER}, got {t}"));
                     }
                 }
+                // MapInfo stores an object id, not raw coordinates. Reuse a
+                // placed start when possible and undo a new point with its slot.
+                let mut placed = None;
+                if let Some([x, y]) = start_location {
+                    let pos = glam::Vec2::new(x, y);
+                    if !doc.objects.objects.iter().any(|o| o.is_start_location() && o.position.truncate() == pos) {
+                        let mut name = format!("Player {id} start");
+                        let mut suffix = 1;
+                        while doc.objects.objects.iter().any(|o| o.name == name) {
+                            suffix += 1;
+                            name = format!("Player {id} start {suffix}");
+                        }
+                        placed = Some(Op::PlaceObject {
+                            kind: ObjectKind::Point,
+                            type_id: crate::known::POINT_START_LOCATION.into(),
+                            x, y, player: None, rotation: 0.0, name,
+                        }.run(doc)?.edit);
+                    }
+                }
                 let before = Box::new(doc.info.clone());
                 let created = !doc.info.players.iter().any(|p| p.id == id);
                 if created {
@@ -1169,14 +1260,12 @@ impl Op {
                 } else {
                     format!("Edit player {id}")
                 };
-                ok(
-                    label,
-                    Edit::Info {
-                        before,
-                        after: Box::new(doc.info.clone()),
-                    },
-                    json!({"created": created}),
-                )
+                let info = Edit::Info { before, after: Box::new(doc.info.clone()) };
+                let edit = match placed {
+                    Some(point) => Edit::Batch(vec![point, info]),
+                    None => info,
+                };
+                ok(label, edit, json!({"created": created}))
             }
             Op::AddTextureLayer { texture, fill } => {
                 let texture = texture.trim().to_owned();

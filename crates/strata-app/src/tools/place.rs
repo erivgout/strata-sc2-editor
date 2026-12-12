@@ -66,6 +66,8 @@ impl ToolState {
         state.commit(format!("Place {name}"), Edit::Object { id, before: None, after: Some(o) });
         state.selection.objects.clear();
         state.selection.objects.insert(id);
+        state.selection.region = None;
+        state.selection.camera = None;
     }
 
     pub(crate) fn region_tool(&mut self, state: &mut EditorState, input: &ToolInput) {

@@ -696,6 +696,14 @@ pub enum CatalogKind {
     Other,
 }
 
+/// MPQ names are case-insensitive. Retain the spelling for folder maps.
+pub fn file_stem(file: &str) -> &str {
+    match file.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("xml") => stem,
+        _ => file,
+    }
+}
+
 impl CatalogKind {
     pub const ALL: [CatalogKind; 11] = [
         CatalogKind::Unit,
@@ -712,19 +720,8 @@ impl CatalogKind {
     ];
 
     pub fn from_file(file: &str) -> CatalogKind {
-        match file.trim_end_matches(".xml") {
-            "UnitData" => CatalogKind::Unit,
-            "AbilData" => CatalogKind::Ability,
-            "WeaponData" => CatalogKind::Weapon,
-            "EffectData" => CatalogKind::Effect,
-            "BehaviorData" => CatalogKind::Behavior,
-            "UpgradeData" => CatalogKind::Upgrade,
-            "ActorData" => CatalogKind::Actor,
-            "ModelData" => CatalogKind::Model,
-            "ButtonData" => CatalogKind::Button,
-            "RequirementData" => CatalogKind::Requirement,
-            _ => CatalogKind::Other,
-        }
+        let stem = file_stem(file);
+        Self::ALL.into_iter().find(|k| k.file().eq_ignore_ascii_case(stem)).unwrap_or(Self::Other)
     }
 
     pub fn file(self) -> &'static str {

@@ -1,0 +1,55 @@
+{
+  "steps": [
+    {
+      "tool": "terrain_brush",
+      "arguments": { "tool": "flatten", "rect": [10, 10, 18, 18], "height": 17 }
+    },
+    {
+      "tool": "add_texture_layer",
+      "arguments": { "texture": "AgriaGrassGreen" }
+    },
+    {
+      "tool": "terrain_brush",
+      "arguments": { "tool": "paint", "rect": [10, 10, 18, 18], "layer": 1 }
+    },
+    {
+      "tool": "place_objects",
+      "arguments": {
+        "objects": [
+          { "kind": "point", "name": "Spawn", "x": 14, "y": 14 },
+          { "kind": "point", "type_id": "StartLoc", "name": "West", "x": 10, "y": 21 },
+          { "kind": "point", "type_id": "StartLoc", "name": "East", "x": 22, "y": 11 }
+        ]
+      }
+    },
+    {
+      "tool": "create_trigger",
+      "arguments": {
+        "name": "Wave",
+        "comment": "Spawn three units at the named point every ten game seconds.",
+        "events": [
+          { "function": "TriggerAddEventTimePeriodic", "args": { "dur": 10 } }
+        ],
+        "locals": [
+          { "name": "Count", "type": "int", "initial": 3 }
+        ],
+        "actions": [
+          {
+            "function": "UnitCreate",
+            "args": {
+              "count": { "var": "Count" },
+              "type": { "string": "Marine" },
+              "pos": { "point": "Spawn" }
+            }
+          }
+        ]
+      }
+    },
+    { "tool": "set_player", "arguments": { "id": 1, "start_location": [10, 21] } },
+    { "tool": "set_player", "arguments": { "id": 2, "start_location": [22, 11] } },
+    {
+      "tool": "extend_trigger",
+      "arguments": { "name": "Wave", "actions": [{ "wait": 2 }] }
+    }
+  ]
+}

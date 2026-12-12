@@ -15,12 +15,14 @@ pub const INVALID_REQUEST: i64 = -32600;
 pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 
-const INSTRUCTIONS: &str = "Strata edits StarCraft II maps. Call editor_status first: tool calls go to the Strata editor \
-the user has open (live, undoable, labeled AI in its History) when it is connected, otherwise to a headless map in this \
-server that you open with map_open / map_new and write with map_save. Coordinates are world units equal to terrain cells, \
-(0,0) is the south-west corner, x grows east and y north; new maps have flat ground at height 12 (cliff level 2). \
-Inspect before editing (map_summary, list_objects, terrain_stats, list_triggers, get_trigger) and check your work with \
-validate_map and get_galaxy_script. Every edit is one undo step; use undo if a result is not what you wanted.";
+const INSTRUCTIONS: &str = "Strata edits StarCraft II maps. Start with editor_status and map_summary. \
+A connected editor receives live, undoable edits labeled AI. Otherwise use map_open or map_new, then map_save in headless mode. \
+Coordinates are terrain cells from the south-west corner, +x east and +y north. Use terrain_brush with rect for exact fills, \
+points for strokes, sample_height for materials and pathing, and render_map for a visual check. \
+Use map_new with melee:false for a blank custom game. If trigger_source is sc2_editor, the original script is preserved and \
+new triggers cannot be merged into that archive. Look up parameter ids with search_trigger_functions, use named args, \
+and extend_trigger to append without replacing existing work. Simulate a sequence with preview_edits and pass the same steps \
+to apply_edits for one undo. Verify with validate_map, check_path and get_trigger.";
 
 fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.into()}})

@@ -212,24 +212,7 @@ pub fn default_dock(ws: Workspace) -> DockState<Tab> {
 /// Sizes offered by the new map dialog (square maps).
 const SIZE_PRESETS: [u32; 6] = [64, 96, 128, 160, 192, 256];
 
-/// Tileset ids and display names offered by the new map dialog.
-const TILESETS: [(&str, &str); 14] = [
-    ("Char", "Char (volcanic)"),
-    ("Agria", "Agria (grassland)"),
-    ("BelShir", "Bel'Shir (jungle)"),
-    ("Korhal", "Korhal (city)"),
-    ("MarSara", "Mar Sara (desert)"),
-    ("Zerus", "Zerus (primal)"),
-    ("Aiur", "Aiur"),
-    ("Shakuras", "Shakuras"),
-    ("Ulnar", "Ulnar (ruins)"),
-    ("Braxis", "Braxis (ice)"),
-    ("Avernus", "Avernus"),
-    ("Redstone", "Redstone"),
-    ("Xil", "Xil (lava)"),
-    ("Haven", "Haven"),
-];
-
+/// Settings for a new flat map.
 struct NewMapForm {
     name: String,
     preset: Option<u32>,
@@ -237,6 +220,8 @@ struct NewMapForm {
     height: u32,
     tileset: String,
     base_level: u8,
+    melee: bool,
+    melee_bases: bool,
 }
 
 impl Default for NewMapForm {
@@ -248,6 +233,8 @@ impl Default for NewMapForm {
             height: 128,
             tileset: "Char".into(),
             base_level: 2,
+            melee: true,
+            melee_bases: true,
         }
     }
 }
@@ -260,19 +247,19 @@ impl NewMapForm {
         }
     }
 
-    fn build(&self) -> MapDocument {
+    fn bases_fit(&self) -> bool {
         let (w, h) = self.size();
-        let mut doc = MapDocument::new(self.name.trim(), w, h);
-        doc.info.tileset = self.tileset.clone();
-        let level = self.base_level.min(15);
-        let t = &mut doc.terrain;
-        let detail = t.heights.first().copied().unwrap_or(0.0)
-            - t.cliff_levels.first().copied().unwrap_or(0) as f32
-                * strata_core::terrain::CLIFF_LEVEL_HEIGHT;
-        t.cliff_levels.iter_mut().for_each(|c| *c = level);
-        let height = level as f32 * strata_core::terrain::CLIFF_LEVEL_HEIGHT + detail;
-        t.heights.iter_mut().for_each(|v| *v = height);
-        doc
+        w.min(h) >= MapDocument::MIN_MELEE_SIZE
+    }
+
+    fn build(&self) -> Result<MapDocument, &'static str> {
+        let (w, h) = self.size();
+        let mut doc = MapDocument::new_flat(self.name.trim(), w, h, self.base_level, self.melee);
+        doc.set_starting_tileset(&self.tileset);
+        if self.melee && self.melee_bases && self.bases_fit() {
+            doc.seed_melee_bases()?;
+        }
+        Ok(doc)
     }
 }
 
@@ -1664,7 +1651,7 @@ impl StrataApp {
                     });
                     ui.add_space(16.0);
                     ui.columns(2, |cols| {
-                        if action_card(&mut cols[0], "New map", "Start from a blank map: pick a size and tileset.", &t)
+                        if action_card(&mut cols[0], "New map", "Choose terrain and a melee or custom game.", &t)
                         {
                             self.queued.push(Command::NewMap);
                         }
@@ -1698,7 +1685,7 @@ impl StrataApp {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.settings.show_welcome, "Show this when Strata starts");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Start with an empty map").clicked() {
+                            if ui.button("Continue to editor").clicked() {
                                 ui.close();
                             }
                         });
@@ -1727,6 +1714,18 @@ impl StrataApp {
                             if ui.memory(|m| m.focused().is_none()) {
                                 r.request_focus();
                             }
+                            ui.end_row();
+
+                            ui.label("Game type");
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(&mut form.melee, true, "Melee");
+                                    ui.selectable_value(&mut form.melee, false, "Custom");
+                                });
+                                let help = if form.melee { "Includes standard starting units and victory rules." }
+                                    else { "Start with an empty trigger library." };
+                                ui.label(RichText::new(help).small().color(t.text_dim));
+                            });
                             ui.end_row();
 
                             ui.label("Size");
@@ -1781,17 +1780,30 @@ impl StrataApp {
                                 ui.end_row();
                             }
 
+                            if form.melee {
+                                ui.label("Starting bases");
+                                ui.vertical(|ui| {
+                                    if form.bases_fit() {
+                                        ui.checkbox(&mut form.melee_bases, "Place two starts with minerals and gas");
+                                    } else {
+                                        ui.label(RichText::new("Automatic bases need at least 48 × 48 cells.").small().color(t.text_dim));
+                                    }
+                                    if !form.bases_fit() || !form.melee_bases {
+                                        ui.label(RichText::new("Place both starts before testing.").small().color(t.warn));
+                                    }
+                                });
+                                ui.end_row();
+                            }
+
                             ui.label("Tileset");
-                            let current = TILESETS
-                                .iter()
-                                .find(|(id, _)| *id == form.tileset)
-                                .map_or(form.tileset.as_str(), |x| x.1);
+                            let current = strata_core::known::texture_family(&form.tileset)
+                                .map_or(form.tileset.as_str(), |family| family.label);
                             egui::ComboBox::from_id_salt("tileset")
                                 .width(260.0)
                                 .selected_text(current)
                                 .show_ui(ui, |ui| {
-                                    for (id, name) in TILESETS {
-                                        ui.selectable_value(&mut form.tileset, id.to_owned(), name);
+                                    for family in strata_core::known::TEXTURE_FAMILIES {
+                                        ui.selectable_value(&mut form.tileset, family.tileset.to_owned(), family.label);
                                     }
                                 });
                             ui.end_row();
@@ -1799,11 +1811,16 @@ impl StrataApp {
                             ui.label("Base level");
                             ui.horizontal(|ui| {
                                 ui.add(egui::Slider::new(&mut form.base_level, 0..=15));
-                                ui.label(RichText::new("cliff level").small().color(t.text_dim));
+                                ui.label(RichText::new(format!("Height {}", 8 + 2 * form.base_level)).small().color(t.text_dim));
                             });
                             ui.end_row();
                         });
-                    ui.add_space(16.0);
+                    ui.add_space(12.0);
+                    let (w, h) = form.size();
+                    let bounds = strata_core::document::MapInfo::new("", w, h).playable;
+                    ui.label(RichText::new(format!("{w} × {h} cells   ·   {} × {} playable   ·   2 players",
+                        bounds[2] - bounds[0], bounds[3] - bounds[1])).color(t.text_dim));
+                    ui.add_space(12.0);
                     let valid = !form.name.trim().is_empty();
                     ui.horizontal(|ui| {
                         if !valid {
@@ -1814,7 +1831,10 @@ impl StrataApp {
                             if primary_button(ui, "Create map", valid, &t).clicked()
                                 || (enter && valid)
                             {
-                                created = Some(form.build());
+                                match form.build() {
+                                    Ok(doc) => created = Some(doc),
+                                    Err(e) => self.state.toast(ToastKind::Error, e),
+                                }
                             }
                             if ui.button("Cancel").clicked() {
                                 ui.close();
@@ -2672,6 +2692,23 @@ fn dashed_rect(p: &egui::Painter, r: Rect, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_melee_maps_are_ready_to_test_unless_manual_custom_or_too_small() {
+        let mut form = NewMapForm::default();
+        let doc = form.build().unwrap();
+        assert_eq!(doc.objects.objects.iter().filter(|o| o.is_start_location()).count(), 2);
+        assert!(doc.info.players.iter().all(|p| p.start_location.is_some()));
+        form.melee_bases = false;
+        assert!(form.build().unwrap().objects.objects.is_empty());
+        form.melee_bases = true;
+        form.melee = false;
+        assert!(form.build().unwrap().objects.objects.is_empty());
+        form.melee = true;
+        form.preset = Some(32);
+        assert!(!form.bases_fit());
+        assert!(form.build().unwrap().objects.objects.is_empty());
+    }
 
     fn tabs(dock: &DockState<Tab>) -> Vec<Tab> {
         dock.iter_all_tabs().map(|(_, t)| *t).collect()

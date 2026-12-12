@@ -72,6 +72,23 @@ impl Default for ViewportState {
     }
 }
 
+impl ViewportState {
+    /// Retain renderer resources and view preferences, but drop transient tools
+    /// before they can apply a stroke, drag or sampled value to another map.
+    pub(crate) fn reset_document(&mut self) {
+        let mut settings = std::mem::take(&mut self.tools.settings);
+        settings.paint_layer = 0;
+        settings.flatten_height = None;
+        self.tools = ToolState { settings, ..Default::default() };
+        self.framed_for = None;
+        self.height_range = None;
+        self.cursor = None;
+        self.footprint = None;
+        self.alt_orbit = false;
+        self.kb_owned = false;
+    }
+}
+
 /// Modes where Alt is a tool modifier, so Alt+drag does not orbit.
 fn alt_is_modifier(mode: Mode) -> bool {
     matches!(mode, Mode::Sculpt | Mode::Regions)
@@ -695,12 +712,12 @@ fn hud_contents(ui: &mut egui::Ui, state: &mut EditorState, level: usize, tk: &T
             ui.label(egui::RichText::new(text).color(tk.text_dim));
         }
     };
-    let size_tip = "Brush size in cells ( [ and ] )";
+    let size_tip = "Brush radius in cells ( [ and ] )";
     let strength_tip = "Brush strength (Shift+[ and Shift+])";
     ui.separator();
-    label(ui, "Size");
+    label(ui, "Radius");
     if level >= 3 {
-        ui.add(egui::DragValue::new(&mut b.radius).range(0.5..=64.0).speed(0.1).max_decimals(1).prefix("Size "))
+        ui.add(egui::DragValue::new(&mut b.radius).range(0.5..=64.0).speed(0.1).max_decimals(1).prefix("Radius "))
             .on_hover_text(size_tip);
     } else {
         ui.add(egui::Slider::new(&mut b.radius, 0.5..=64.0).logarithmic(true).max_decimals(1)).on_hover_text(size_tip);

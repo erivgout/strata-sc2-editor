@@ -120,15 +120,7 @@ fn is_default(e: &CatalogEntry) -> bool {
 }
 
 fn kind_of_file(file: &str) -> CatalogKind {
-    let stem = file.rsplit('/').next().unwrap_or(file);
-    let stem = stem
-        .strip_suffix(".xml")
-        .or_else(|| stem.strip_suffix(".XML"))
-        .unwrap_or(stem);
-    CatalogKind::ALL
-        .into_iter()
-        .find(|k| *k != CatalogKind::Other && k.file().eq_ignore_ascii_case(stem))
-        .unwrap_or(CatalogKind::Other)
+    CatalogKind::from_file(file.rsplit('/').next().unwrap_or(file))
 }
 
 impl BaseCatalog {

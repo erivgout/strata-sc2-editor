@@ -49,6 +49,10 @@ impl PlacedObject {
         }
     }
 
+    pub fn is_start_location(&self) -> bool {
+        self.kind == ObjectKind::Point && self.type_id == crate::known::POINT_START_LOCATION
+    }
+
     pub fn display_name(&self) -> &str {
         if self.name.is_empty() { &self.type_id } else { &self.name }
     }

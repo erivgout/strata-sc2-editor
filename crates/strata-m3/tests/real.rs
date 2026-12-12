@@ -85,9 +85,15 @@ fn parses_every_installed_model() {
     let (mut ok, mut failed, mut unreadable) = (0, 0, 0);
     let mut errors = std::collections::BTreeMap::<String, usize>::new();
     for f in storage.files() {
-        let Ok(bytes) = block_on(storage.read(&f.path)) else {
-            unreadable += 1;
-            continue;
+        let bytes = match block_on(storage.read(&f.path)) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if unreadable < 3 {
+                    eprintln!("Cannot read {}: {e}", f.path);
+                }
+                unreadable += 1;
+                continue;
+            }
         };
         match strata_m3::parse(&bytes) {
             Ok(_) => ok += 1,

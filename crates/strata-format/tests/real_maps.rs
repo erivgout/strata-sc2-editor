@@ -1,5 +1,5 @@
-//! Real-map tests. Gated: set `STRATA_TEST_MAP` to one or more unpacked
-//! `.SC2Map` folders (separated by `;`). Without it the test does nothing.
+//! Real-map tests. Gated: set `STRATA_TEST_MAP` to one or more
+//! `.SC2Map` archives or unpacked folders (separated by `;`). Without it the test does nothing.
 //!
 //! ```text
 //! STRATA_TEST_MAP="C:/Users/me/Documents/StarCraft II/Maps/test_map.SC2Map" cargo test -p strata-format --test real_maps -- --nocapture
@@ -10,7 +10,7 @@
 use std::path::Path;
 
 use strata_core::objects::ObjectKind;
-use strata_format::{load_files, read_folder, save_files, FileMap};
+use strata_format::{load_files, load_path, save_files, FileMap};
 
 fn maps() -> Vec<String> {
     std::env::var("STRATA_TEST_MAP")
@@ -33,8 +33,8 @@ fn real_maps_roundtrip_and_edit() {
         return;
     }
     for m in maps {
-        let files = read_folder(Path::new(&m)).expect("read map folder");
-        let doc = load_files(files.clone()).expect("load");
+        let doc = load_path(Path::new(&m)).expect("load map");
+        let files = doc.passthrough.clone();
         eprintln!(
             "{m}: {}x{} tileset {:?}, {} players, {} objects, {} cameras, {} regions, {} catalog entries, {} locales, {} layers",
             doc.info.width,

@@ -14,7 +14,7 @@ use strata_core::history::Edit;
 use strata_core::known::{self, UnitGroup};
 use strata_core::objects::{ObjectKind, PlacedObject};
 use strata_core::regions::{Camera, Region, Shape};
-use strata_core::terrain::{pathing, TextureLayer, MAX_TEXTURE_LAYERS};
+use strata_core::terrain::{TextureLayer, MAX_TEXTURE_LAYERS};
 
 use crate::render::mesh::texture_color;
 use crate::render::overlay::player_color;
@@ -26,10 +26,18 @@ use crate::tools::{CliffOp, SculptTool};
 #[derive(Default)]
 pub struct InspectorState {
     pending: Option<Pending>,
+    object_search: String,
+    object_kind: Option<ObjectKind>,
     unit_search: String,
     doodad_search: String,
     unit_filters: UnitFilters,
     icons: crate::unit_icons::UnitIcons,
+}
+
+impl InspectorState {
+    pub(crate) fn editing(&self) -> bool {
+        self.pending.is_some()
+    }
 }
 
 /// The unit picker's filters, like the Galaxy Editor's palette: object
@@ -145,15 +153,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     let mut edits = Edits { active: false };
     ui.spacing_mut().item_spacing.y = 6.0;
 
-    let has_selection =
-        !state.selection.objects.is_empty() || state.selection.region.is_some() || state.selection.camera.is_some();
-
     ui.label(RichText::new(state.mode.label()).size(16.0).strong());
     tool_options(ui, state, &mut edits, &tk);
 
     ui.add_space(4.0);
     ui.separator();
-    if has_selection {
+    if !state.selection.objects.is_empty() || state.selection.region.is_some() || state.selection.camera.is_some() {
         if !state.selection.objects.is_empty() {
             object_properties(ui, state, &mut edits, &tk);
         }
@@ -163,12 +168,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         if state.selection.camera.is_some() {
             camera_properties(ui, state, &mut edits);
         }
-    } else {
-        ui.label(RichText::new("Nothing selected").strong());
-        ui.label(
-            RichText::new("Click a unit on the map, or press 6 to place units. Press 1 for Select, then drag a box to select several.")
-                .color(tk.text_dim),
-        );
+    } else if state.mode == Mode::Select && state.doc.objects.objects.is_empty() {
+        ui.label(RichText::new("Place your first object").strong());
+        ui.horizontal_wrapped(|ui| {
+            for (mode, label) in [(Mode::Units, "Unit  6"), (Mode::Doodads, "Doodad  7"), (Mode::Points, "Point  8")] {
+                if ui.button(label).clicked() {
+                    state.mode = mode;
+                }
+            }
+        });
+        hint(ui, &tk, "For melee maps, choose Point and place a start location for each player.");
     }
 
     if !edits.active {
@@ -182,24 +191,115 @@ fn hint(ui: &mut egui::Ui, tk: &Tokens, text: &str) {
     ui.label(RichText::new(text).color(tk.text_dim).size(12.0));
 }
 
+fn object_matches(o: &PlacedObject, kind: Option<ObjectKind>, query: &str) -> bool {
+    kind.is_none_or(|k| o.kind == k) && (query.is_empty()
+        || o.name.to_lowercase().contains(query)
+        || o.type_id.to_lowercase().contains(query)
+        || query.strip_prefix('#').and_then(|id| id.parse::<u32>().ok()) == Some(o.id.0))
+}
+
+/// Virtualize the rows so large maps only lay out the visible results.
+fn object_browser(ui: &mut egui::Ui, state: &mut EditorState, tk: &Tokens) {
+    let objects = &state.doc.objects.objects;
+    if objects.is_empty() { return; }
+    let st = &mut state.ui.inspector;
+    ui.horizontal(|ui| {
+        let w = ui.available_width() - 72.0;
+        ui.add(egui::TextEdit::singleline(&mut st.object_search).hint_text("Name, type or #id").desired_width(w.max(60.0)));
+        if ui.add_enabled(!st.object_search.is_empty(), egui::Button::new("Clear")).clicked() {
+            st.object_search.clear();
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for (kind, label) in [(None, "All"), (Some(ObjectKind::Unit), "Units"), (Some(ObjectKind::Doodad), "Doodads"), (Some(ObjectKind::Point), "Points")] {
+            ui.selectable_value(&mut st.object_kind, kind, label);
+        }
+    });
+    let q = st.object_search.trim().to_lowercase();
+    let matches: Vec<_> = objects.iter().filter(|o| object_matches(o, st.object_kind, &q)).collect();
+    if matches.is_empty() {
+        hint(ui, tk, "No matches. Try a different type or clear the search.");
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("{} of {} objects", matches.len(), objects.len())).color(tk.text_dim).small());
+        if ui.small_button("Select results").clicked() {
+            state.selection.objects = matches.iter().map(|o| o.id).collect();
+            state.selection.region = None;
+            state.selection.camera = None;
+        }
+    });
+    let mut frame = false;
+    egui::ScrollArea::vertical().id_salt("placed-objects").max_height(150.0).auto_shrink([false, true])
+        .show_rows(ui, 21.0, matches.len(), |ui, rows| {
+            for i in rows {
+                let o = matches[i];
+                let owner = match o.kind {
+                    ObjectKind::Unit => format!("P{}", o.player),
+                    ObjectKind::Doodad => "Doodad".into(),
+                    ObjectKind::Point => "Point".into(),
+                };
+                let selected = state.selection.objects.contains(&o.id);
+                let meta = RichText::new(format!("{owner}   #{}", o.id.0)).small().color(tk.text_dim);
+                let button = egui::Button::selectable(selected, o.display_name()).right_text(meta).truncate();
+                let r = ui.add_sized([ui.available_width(), 21.0], button)
+                    .on_hover_text(format!("{}  ({:.1}, {:.1})\nShift adds to selection. Double-click to frame.", o.type_id, o.position.x, o.position.y));
+                if r.clicked() {
+                    if !ui.input(|input| input.modifiers.shift) {
+                        state.selection.objects.clear();
+                    }
+                    if !state.selection.objects.insert(o.id) {
+                        state.selection.objects.remove(&o.id);
+                    }
+                    state.selection.region = None;
+                    state.selection.camera = None;
+                    frame = r.double_clicked();
+                }
+            }
+        });
+    ui.horizontal_wrapped(|ui| {
+        let n = state.selection.objects.len();
+        if ui.add_enabled(n > 0, egui::Button::new("Frame  F")).clicked() { frame = true; }
+        if ui.add_enabled(n > 0, egui::Button::new("Deselect")).clicked() { state.selection.objects.clear(); }
+        if n > 0 { ui.label(RichText::new(format!("{n} selected")).color(tk.accent_text).small()); }
+    });
+    if frame { super::viewport::frame_selection(state); }
+}
+
 fn tool_options(ui: &mut egui::Ui, state: &mut EditorState, edits: &mut Edits, tk: &Tokens) {
     match state.mode {
-        Mode::Select => hint(ui, tk, "Click to select, Shift+click to add, drag a box to select several. Drag to move (N toggles snapping). R / Shift+R rotate, Delete removes, Ctrl+D duplicates, F frames."),
+        Mode::Select => {
+            hint(ui, tk, "Click or drag a box to select. Shift adds to the selection. Drag objects to move them.");
+            object_browser(ui, state, tk);
+        }
         Mode::Sculpt => {
             sub_tool_picker(ui, state, false);
-            hint(ui, tk, state.ui.viewport.tools.settings.sculpt.hint());
+            let settings = &mut state.ui.viewport.tools.settings;
+            if settings.sculpt == SculptTool::Flatten {
+                ui.horizontal_wrapped(|ui| {
+                    let mut fixed = settings.flatten_height.is_some();
+                    if ui.checkbox(&mut fixed, "Fixed height").changed() {
+                        settings.flatten_height = fixed.then_some(state.doc.terrain.heights[0]);
+                    }
+                    if let Some(h) = &mut settings.flatten_height {
+                        ui.add(egui::DragValue::new(h).range(-16.0..=64.0).speed(0.1).max_decimals(2));
+                    }
+                });
+                if settings.flatten_height.is_none() { hint(ui, tk, settings.sculpt.hint()); }
+            } else { hint(ui, tk, settings.sculpt.hint()); }
+            hint(ui, tk, "Press I over the map to sample a height and flatten to it.");
             brush_controls(ui, state);
         }
         Mode::Paint => {
             texture_layers(ui, state, edits, tk);
             sub_tool_picker(ui, state, false);
-            hint(ui, tk, "Hold Ctrl to erase while painting.");
+            hint(ui, tk, "Press I to sample the visible texture. Ctrl swaps paint and erase.");
             brush_controls(ui, state);
         }
         Mode::Cliff => {
             sub_tool_picker(ui, state, false);
             cliff_level_grid(ui, state);
-            hint(ui, tk, "Raise and lower step one level from where the stroke starts. Hold Ctrl to invert.");
+            hint(ui, tk, "Press I to sample a level. Ctrl swaps raise and lower.");
             brush_controls(ui, state);
         }
         Mode::Pathing => {
@@ -207,10 +307,9 @@ fn tool_options(ui: &mut egui::Ui, state: &mut EditorState, edits: &mut Edits, t
             ui.horizontal(|ui| {
                 swatch(ui, crate::render::overlay::MAP.error);
                 ui.label("Unwalkable");
-                swatch(ui, crate::render::overlay::MAP.warn);
-                ui.label("Unbuildable");
+                ui.label(RichText::new("Ground units cannot cross").small().color(tk.text_dim));
             });
-            hint(ui, tk, "Hold Ctrl to clear the chosen flags.");
+            hint(ui, tk, "Ctrl swaps paint and clear.");
             brush_controls(ui, state);
         }
         Mode::Units => {
@@ -225,7 +324,7 @@ fn tool_options(ui: &mut egui::Ui, state: &mut EditorState, edits: &mut Edits, t
             hint(ui, tk, "Click to place; keep clicking to place more. Esc or Select (1) stops.");
         }
         Mode::Points => {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Type");
                 for k in known::POINT_TYPES {
                     let on = state.ui.viewport.tools.settings.point_type == k.id;
@@ -322,22 +421,6 @@ pub fn sub_tool_picker(ui: &mut egui::Ui, state: &mut EditorState, compact: bool
             }
         }
         Mode::Pathing => {
-            let flags = |ui: &mut egui::Ui| {
-                // Only this flag is written to .SC2Map files today.
-                let on = s.pathing_flags & pathing::UNWALKABLE != 0;
-                if ui
-                    .add(egui::Button::selectable(on, "Unwalkable"))
-                    .on_hover_text("Ground units cannot path here")
-                    .clicked()
-                {
-                    s.pathing_flags ^= pathing::UNWALKABLE;
-                }
-            };
-            if compact {
-                segmented(ui, true, flags);
-            } else {
-                ui.horizontal_wrapped(flags);
-            }
             segmented(ui, compact, |ui| {
                 if ui.add(egui::Button::selectable(!s.pathing_clear, "Paint")).clicked() {
                     s.pathing_clear = false;
@@ -390,7 +473,7 @@ pub fn brush_controls(ui: &mut egui::Ui, state: &mut EditorState) {
     };
     ui.spacing_mut().slider_width = (ui.available_width() - 150.0).clamp(80.0, 200.0);
     egui::Grid::new("brush-grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        ui.label("Size");
+        ui.label("Radius");
         size(ui, b);
         ui.end_row();
         if uses_strength {
@@ -405,6 +488,11 @@ pub fn brush_controls(ui: &mut egui::Ui, state: &mut EditorState) {
         ui.horizontal(|ui| shape(ui, b));
         ui.end_row();
     });
+    let tk = theme::tokens(ui.ctx());
+    hint(ui, &tk, "Drag to brush. Shift+drag fills a rectangle. Esc cancels.");
+    if matches!(state.mode, Mode::Paint) || (state.mode == Mode::Sculpt && state.ui.viewport.tools.settings.sculpt == SculptTool::Flatten) {
+        hint(ui, &tk, "Rectangle fills use full strength.");
+    }
 }
 
 fn falloff_label(f: Falloff) -> &'static str {
@@ -442,14 +530,14 @@ fn texture_layers(ui: &mut egui::Ui, state: &mut EditorState, edits: &mut Edits,
     let mut action: Option<(&str, LayerOp)> = None;
     let mut new_paint = None;
     for i in (0..n).rev() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let id = state.doc.terrain.layers[i].texture.clone();
             let c = texture_color(&id);
             swatch(ui, Color32::from_rgb(c[0], c[1], c[2]));
             let selected = state.ui.viewport.tools.settings.paint_layer == i;
             if ui
                 .add(egui::Button::selectable(selected, format!("{}", i + 1)))
-                .on_hover_text("Paint this layer")
+                .on_hover_text(format!("Paint this layer · MCP layer {i}"))
                 .clicked()
             {
                 new_paint = Some(i);
@@ -495,7 +583,7 @@ fn texture_layers(ui: &mut egui::Ui, state: &mut EditorState, edits: &mut Edits,
 
     // Add a layer.
     let can_add = n < MAX_TEXTURE_LAYERS;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let tileset = state.doc.info.tileset.clone();
         let s = &mut state.ui.viewport.tools.settings;
         let r = ui.add_enabled(
@@ -1298,6 +1386,17 @@ fn camera_properties(ui: &mut egui::Ui, state: &mut EditorState, edits: &mut Edi
 mod tests {
     use super::*;
     use strata_core::MapDocument;
+
+    #[test]
+    fn placed_search_matches_type_name_and_exact_ids() {
+        let mut o = PlacedObject::new(strata_core::objects::ObjectId(32), ObjectKind::Unit, "Marine", glam::Vec3::ZERO);
+        o.name = "West guard".into();
+        for q in ["mar", "guard", "#32", ""] {
+            assert!(object_matches(&o, None, q));
+            assert!(!object_matches(&o, Some(ObjectKind::Point), q));
+        }
+        assert!(!object_matches(&o, None, "#3"));
+    }
 
     #[test]
     fn pending_object_edit_commits_once() {

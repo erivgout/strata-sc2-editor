@@ -215,51 +215,45 @@ impl Strata {
     /// Save the active target's map to `path` (or where it came from).
     pub fn save(&self, path: Option<PathBuf>) -> Result<Outcome, String> {
         let target = self.target();
-        let (doc, known) = match target {
+        let value = match target {
             Target::Editor => {
-                let out = self.run("map_save", LinkKind::Query(Query::Document))?;
-                if out.target == Target::Headless {
-                    // The editor disconnected in between; save the headless map instead.
-                    return self.save(path);
+                // The live editor may open another map between requests.
+                let path = path.ok_or("pass path when saving the editor's map, e.g. \"C:/Maps/MyMap.SC2Map\" (Strata won't guess which file the open map belongs to)")?;
+                let mut out = self.run("map_save", LinkKind::Query(Query::Document))?;
+                if out.target != Target::Editor {
+                    return Err("The editor disconnected before the save. Check editor_status and retry.".into());
                 }
+                let snapshot = out.value.as_object_mut()
+                    .and_then(|o| o.remove("_editor_snapshot"))
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("invalid editor snapshot: {e}"))?;
                 let doc: MapDocument = serde_json::from_value(out.value)
                     .map_err(|e| format!("the editor sent a map this server cannot read: {e}"))?;
-                // The user can open another map in the editor at any time, so
-                // a remembered path may belong to a different map: require one.
-                if path.is_none() {
-                    return Err("pass path when saving the editor's map, e.g. \"C:/Maps/MyMap.SC2Map\" (Strata won't guess which file the open map belongs to)".into());
+                write_map(&doc, &path)?;
+                let shown = absolute(&path).display().to_string();
+                let mut value = json!({"saved": shown});
+                match self.run("map_save", LinkKind::Saved { path: shown, snapshot }) {
+                    Ok(ack) if ack.target == Target::Editor => {}
+                    Ok(_) => value["warning"] = json!("The editor disconnected before confirming the save."),
+                    Err(e) => value["warning"] = json!(e),
                 }
-                (doc, None)
+                value
             }
             Target::Headless => {
-                let h = lock(&self.headless);
-                (h.doc.clone(), h.path.clone())
-            }
-        };
-        let path = path.or(known).ok_or(
-            "this map has no file yet; pass path, e.g. \"C:/Maps/MyMap.SC2Map\" or \"MyMap.strata.json\"".to_owned(),
-        )?;
-        write_map(&doc, &path)?;
-        let shown = absolute(&path).display().to_string();
-        match target {
-            Target::Editor => {
-                let _ = self.run(
-                    "map_save",
-                    LinkKind::Saved {
-                        path: shown.clone(),
-                    },
-                );
-            }
-            Target::Headless => {
+                // Serialize saves with edits, so the saved revision cannot move
+                // between taking a copy of the map and marking it clean.
                 let mut h = lock(&self.headless);
+                let path = path.or_else(|| h.path.clone()).ok_or(
+                    "this map has no file yet; pass path, e.g. \"C:/Maps/MyMap.SC2Map\" or \"MyMap.strata.json\"",
+                )?;
+                write_map(&h.doc, &path)?;
                 h.history.mark_saved();
                 h.path = Some(path.clone());
+                json!({"saved": absolute(&path).display().to_string()})
             }
-        }
-        Ok(Outcome {
-            target,
-            value: json!({"saved": shown}),
-        })
+        };
+        Ok(Outcome { target, value })
     }
 
     /// Everything `editor_status` reports.

@@ -18,6 +18,8 @@ use crate::validate::Severity;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "query", rename_all = "snake_case")]
 pub enum Query {
+    /// Run edits and validation on a private copy, including in read-only live sessions.
+    PreviewEdits { steps: Vec<super::Op> },
     /// Map metadata, players, counts, terrain overview, problem counts.
     Summary,
     ListObjects {
@@ -47,7 +49,7 @@ pub enum Query {
     GetTrigger {
         name: String,
     },
-    /// Generated MapScript.galaxy, optionally just one trigger's section.
+    /// Active MapScript.galaxy, optionally just one Strata trigger section.
     GalaxyScript {
         #[serde(default)]
         trigger: Option<String>,
@@ -158,6 +160,17 @@ impl Query {
         let limit = |l: &Option<usize>| l.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         Ok(match self {
             Query::Summary => summary(doc, history, base),
+            Query::PreviewEdits { steps } => {
+                let (staged, _, results) = super::stage(doc, steps.clone())?;
+                let validation = Query::Validate.run_with(&staged, history, base)?;
+                let (low, high) = staged.terrain.min_max_height();
+                json!({
+                    "preview": true, "steps": results, "validation": validation,
+                    "height_range": [round(low), round(high)],
+                    "objects": staged.objects.objects.len(),
+                    "triggers": staged.triggers.triggers().len(),
+                })
+            }
             Query::ListObjects {
                 kind,
                 type_id,
@@ -234,13 +247,13 @@ impl Query {
                     .into_iter()
                     .find(|t| &t.name == name)
                     .ok_or_else(|| OpError::NotFound(format!("trigger \"{name}\"")))?;
-                json!({"trigger": t, "galaxy": trigger_section(doc, name).unwrap_or_default()})
+                json!({"trigger": t, "galaxy": crate::galaxy::trigger_section(doc, t)})
             }
             Query::GalaxyScript { trigger } => match trigger {
                 Some(name) => json!({
                     "script": trigger_section(doc, name).ok_or_else(|| OpError::NotFound(format!("trigger \"{name}\"")))?
                 }),
-                None => json!({"script": crate::galaxy::generate(doc)}),
+                None => json!({"script": crate::galaxy::preview(doc).script}),
             },
             Query::CheckPath { from, to } => {
                 let grid = crate::walk::WalkGrid::new(doc);
@@ -297,11 +310,16 @@ impl Query {
                         let vx = (x.round().max(0.0) as u32).min(t.width);
                         let vy = (y.round().max(0.0) as u32).min(t.height);
                         let cliff = t.cliff_levels[t.vertex_index(vx, vy)];
-                        let cell = t.cell_index(vx.min(t.width - 1), vy.min(t.height - 1));
+                        // Pathing belongs to cells, unlike cliff levels at vertices.
+                        let cell = t.cell_index((*x as u32).min(t.width - 1), (*y as u32).min(t.height - 1));
                         json!({
                             "x": x, "y": y,
                             "height": round(t.sample_height(*x, *y)),
                             "cliff_level": cliff,
+                            "textures": t.blended_weights(t.vertex_index(vx, vy)).iter().zip(&t.layers)
+                                .enumerate().filter(|(_, (w, _))| **w > 0.0)
+                                .map(|(i, (w, layer))| json!({"layer": i, "texture": layer.texture, "weight": round(*w)}))
+                                .collect::<Vec<_>>(),
                             "pathing": pathing_names(t.pathing[cell]),
                             "inside_map": inside,
                         })
@@ -439,6 +457,7 @@ fn summary(doc: &MapDocument, history: &History, base: Option<&BaseCatalog>) -> 
         "description": doc.info.description,
         "author": doc.info.author,
         "tileset": doc.info.tileset,
+        "trigger_source": if doc.has_editor_triggers() { "sc2_editor" } else { "strata" },
         "size": [doc.info.width, doc.info.height],
         "playable": doc.info.playable,
         "players": doc.info.players.iter().map(|p| json!({
@@ -458,6 +477,7 @@ fn summary(doc: &MapDocument, history: &History, base: Option<&BaseCatalog>) -> 
             "cameras": doc.cameras.len(),
             "triggers": doc.triggers.triggers().len(),
             "variables": doc.triggers.variables.len(),
+            "functions": doc.triggers.functions.len(),
             "data_entries": doc.data.entries.len(),
             "strings": doc.strings.all_keys().len(),
         },
@@ -465,6 +485,8 @@ fn summary(doc: &MapDocument, history: &History, base: Option<&BaseCatalog>) -> 
             "min_height": round(lo),
             "max_height": round(hi),
             "texture_layers": doc.terrain.layers.iter().map(|l| l.texture.as_str()).collect::<Vec<_>>(),
+            "suggested_textures": crate::known::texture_family(&doc.info.tileset).into_iter()
+                .flat_map(|family| family.textures).map(|t| t.id).collect::<Vec<_>>(),
             "water_height": doc.terrain.water_height,
         },
         "dependencies": doc.info.dependencies,
@@ -489,7 +511,9 @@ fn list_triggers(doc: &MapDocument) -> Value {
                 }
                 TriggerItem::Trigger(t) => out.push(json!({
                     "name": t.name,
+                    "id": t.id.0,
                     "folder": folder,
+                    "locals": t.locals.len(),
                     "enabled": t.enabled,
                     "initially_on": t.initially_on,
                     "events": t.events.iter().map(|e| e.function.as_str()).collect::<Vec<_>>(),
@@ -504,7 +528,13 @@ fn list_triggers(doc: &MapDocument) -> Value {
     walk(&doc.triggers.items, "", &mut triggers);
     let lib = &doc.triggers;
     json!({
+        "trigger_source": if doc.has_editor_triggers() { "sc2_editor" } else { "strata" },
         "triggers": triggers,
+        "functions": lib.functions.iter().map(|f| json!({
+            "name": f.name,
+            "params": f.params.iter().map(|v| json!({"name":v.name, "type":v.ty.galaxy_name()})).collect::<Vec<_>>(),
+            "returns": f.returns.as_ref().map(|t| t.galaxy_name()),
+        })).collect::<Vec<_>>(),
         "variables": lib.variables.iter().map(|v| json!({
             "name": v.name,
             "galaxy_name": crate::galaxy::global_var(&v.name),
@@ -519,22 +549,8 @@ fn list_triggers(doc: &MapDocument) -> Value {
 
 /// The part of the generated script for one trigger (its two functions).
 fn trigger_section(doc: &MapDocument, name: &str) -> Option<String> {
-    doc.triggers.triggers().iter().find(|t| t.name == name)?;
-    let script = crate::galaxy::generate(doc);
-    let marker = format!("// Trigger: {name}\n");
-    let at = script.find(&marker)?;
-    let line_start = |pos: usize| script[..pos].rfind('\n').map_or(0, |p| p + 1);
-    // Include the separator line above the marker.
-    let start = line_start(at.saturating_sub(1));
-    let body = at + marker.len();
-    let end = match script[body..].find("\n// Trigger: ") {
-        // Stop before the separator line above the next trigger's marker.
-        Some(e) => line_start(body + e),
-        None => script[body..]
-            .find("void InitTriggers")
-            .map_or(script.len(), |e| body + e),
-    };
-    Some(script[start..end].trim_end().to_owned())
+    let t = doc.triggers.triggers().into_iter().find(|t| t.name == name)?;
+    Some(crate::galaxy::trigger_section(doc, t))
 }
 
 fn terrain_stats(doc: &MapDocument, rect: Option<&[f32; 4]>) -> Value {
@@ -724,6 +740,34 @@ mod tests {
         .unwrap();
         assert_eq!(sh["samples"][0]["height"], 12.0);
         assert_eq!(sh["samples"][1]["inside_map"], false);
+    }
+
+    #[test]
+    fn an_existing_editor_map_shows_its_actual_script() {
+        let mut doc = MapDocument::new_flat("Archive", 32, 32, 2, false);
+        doc.passthrough.insert("MAPSCRIPT.GALAXY".into(), b"// original script\r\n".to_vec());
+        let h = History::default();
+        assert_eq!(Query::Summary.run(&doc, &h).unwrap()["trigger_source"], "sc2_editor");
+        let query = Query::GalaxyScript { trigger: None };
+        assert!(query.run(&doc, &h).unwrap()["script"].as_str().unwrap().contains("original script"));
+        doc.triggers = crate::triggers::TriggerLibrary::with_melee_init();
+        assert!(Query::Validate.run(&doc, &h).unwrap()["problems"].to_string().contains("cannot merge"));
+        doc.passthrough.insert("Strata/Triggers.json".into(), serde_json::to_vec(&doc.triggers).unwrap());
+        assert_eq!(Query::Summary.run(&doc, &h).unwrap()["trigger_source"], "strata");
+        assert!(query.run(&doc, &h).unwrap()["script"].as_str().unwrap().contains("Trigger: Melee Initialization"));
+    }
+
+    #[test]
+    fn trigger_section_ignores_lookalike_comments_and_finds_disabled_triggers() {
+        let (mut doc, h) = setup();
+        doc.triggers.custom_script = "// Trigger: Melee Initialization\n// Not a real header".into();
+        let query = Query::GalaxyScript { trigger: Some("Melee Initialization".into()) };
+        let g = query.run(&doc, &h).unwrap();
+        assert!(!g["script"].as_str().unwrap().contains("Not a real header"), "{g}");
+        let id = doc.triggers.items[0].id();
+        doc.triggers.trigger_mut(id).unwrap().enabled = false;
+        let g = query.run(&doc, &h).unwrap();
+        assert!(g["script"].as_str().unwrap().contains("disabled"), "{g}");
     }
 
     #[test]

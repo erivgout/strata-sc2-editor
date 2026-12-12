@@ -11,7 +11,7 @@ use strata_core::document::{PlayerControl, Race};
 use strata_core::objects::ObjectKind;
 use strata_core::ops::link::LinkKind;
 use strata_core::ops::query::Query;
-use strata_core::ops::Op;
+use strata_core::ops::{Op, MAX_BATCH_STEPS};
 use strata_core::regions::Shape;
 use strata_core::terrain::pathing;
 use strata_core::MapDocument;
@@ -91,19 +91,12 @@ fn discard() -> Value {
 
 const ANY_EXPR: &str = "Expression: a number, true/false, a Galaxy source string (\"c_playerAny\", \"\\\"quoted text\\\"\", \"gv_score + 1\") or an object form such as {\"var\": \"Score\"}.";
 
-const TRIGGER_FORMS: &str = r#"Simplified trigger JSON:
-{"name": "Spawn wave",
- "comment": "optional",
- "enabled": true, "initially_on": true,
- "events": [{"function": "TriggerAddEventTimePeriodic", "args": [30.0, "c_timeGame"]}],
- "conditions": ["gv_wave < 10"],
- "actions": [
-   {"function": "UnitCreate", "args": [5, "\"Zergling\"", 0, 2, {"point": "Spawn"}, 270.0]},
-   {"set": "wave", "value": "gv_wave + 1"},
-   {"if": "gv_wave == 10", "then": [{"function": "UIDisplayMessage", "args": ["PlayerGroupAll()", "c_messageAreaSubtitle", {"text": "Msg/Final"}]}], "else": []},
-   {"for": "i", "from": 1, "to": 3, "do": [{"wait": 1.0}]},
-   "UnitKill(gv_boss)"
- ]}
+const TRIGGER_FORMS: &str = r#"Simplified trigger JSON for a point named Spawn:
+{"name":"Spawn wave",
+ "events":[{"function":"TriggerAddEventTimePeriodic","args":{"dur":10}}],
+ "locals":[{"name":"Count","type":"int","initial":3}],
+ "actions":[{"function":"UnitCreate","args":{"count":{"var":"Count"},"type":{"string":"Marine"},"pos":{"point":"Spawn"}}}]}
+Use search_trigger_functions for signatures. For known functions, args can use parameter ids, e.g. {"function":"TriggerAddEventTimePeriodic","args":{"dur":10}}. Omitted named args use library defaults. Locals are [{"name":"Count","type":"int","initial":0}]. Use {"var":"Scores","index":0} for arrays. Loop actions include "break" and "continue".
 Events are TriggerAddEvent* natives; the trigger handle is inserted as their first argument automatically, so leave it out of args.
 Expressions: numbers (integers -> int, decimals -> fixed), true/false, and strings holding Galaxy source. Simple tokens become structured values ("c_..." presets, "\"quoted\"" strings, numbers); anything else is kept verbatim. Object forms: {"string": "hi"}, {"text": "String/Key"} (localized text, StringExternal), {"int": 3}, {"fixed": 1.5}, {"var": "Score"} (global variable by editor name -> gv_Score), {"preset": "c_x"}, {"point": "Name"} (placed point by name), {"raw": "galaxy"}, {"function": "Fn", "args": [...]}, {"op": "==", "lhs": .., "rhs": ..}, {"not": expr}.
 Actions: {"function": "Fn", "args": [...]}, {"set": "Var", "value": expr}, {"if": cond, "then": [...], "else": [...]}, {"while": cond, "do": [...]}, {"for": "i", "from": e, "to": e, "do": [...]}, {"wait": seconds}, {"comment": "..."}, {"raw": "Galaxy statements;"}, "return", or a string of Galaxy statements.
@@ -115,6 +108,7 @@ fn trigger_props(extra: Value) -> Value {
         "comment": string("Designer note shown in the trigger editor."),
         "enabled": boolean("Default true. Disabled triggers never run."),
         "initially_on": boolean("Default true. If false the trigger starts turned off until TriggerEnable is called."),
+        "locals": {"type": "array", "description": "Local variables with name, type and optional initial, array_len and comment.", "items": {"type":"object"}},
         "events": {"type": "array", "description": "Event registrations: [{\"function\": \"TriggerAddEventMapInit\", \"args\": []}]. Omit the trigger argument.", "items": {"type": ["object", "string"]}},
         "conditions": {"type": "array", "description": "Conditions, all must be true. Each is an expression.", "items": {}},
         "actions": {"type": "array", "description": "Actions run in order. See the forms in the tool description.", "items": {}},
@@ -156,20 +150,37 @@ pub fn defs() -> &'static [ToolDef] {
 
 fn build_defs() -> Vec<ToolDef> {
     let xy = "World units (1 unit = 1 terrain cell). (0, 0) is the south-west corner; x grows east, y grows north.";
+    let steps = json!({
+        "type":"array", "minItems":1, "maxItems":MAX_BATCH_STEPS,
+        "description":"Ordered undoable tools with normal arguments. No files, queries, undo/redo, game launch or nested batches.",
+        "items": obj(json!({"tool":string("Edit tool name, e.g. terrain_brush, place_objects or create_trigger."), "arguments":{"type":"object"}}), &["tool","arguments"])
+    });
+    let mut extend = trigger_props(json!({"name":string("Existing trigger name.")}));
+    extend.as_object_mut().unwrap().retain(|k, _| matches!(k.as_str(), "name" | "locals" | "events" | "conditions" | "actions"));
     vec![
+        read(def("preview_edits", "Preview map edits",
+            r#"Simulate 1–32 edits on a private copy. Returns step results, terrain height range, counts and validation. No history or document changes. Example: {"steps":[{"tool":"terrain_brush","arguments":{"tool":"raise","x":16,"y":16}},{"tool":"place_object","arguments":{"kind":"point","name":"Spawn","x":16,"y":16}}]}. Pass the same steps to apply_edits to commit against the current map."#,
+            obj(json!({"steps":steps}), &["steps"]))),
+        destructive(def("apply_edits", "Apply map edits together",
+            "Apply 1–32 undoable tools in order as a single history entry. Each step is {tool, arguments}. Changes all succeed or none are kept. Step indexes are zero-based. Use preview_edits first. Validation warnings do not block edits.",
+            obj(json!({"steps":steps,"label":string("Short description shown in History.")}), &["steps"]))),
         read(def("editor_status", "Editor status",
             "Report where tool calls go: \"editor\" (a running Strata editor connected over the live link; edits appear there immediately and are undoable, labeled AI) or \"headless\" (an in-memory map in this server, saved with map_save). Also reports whether the user allows AI edits, the map name and save state. Call this first.",
             obj(json!({}), &[]))),
         read(def("map_summary", "Map summary",
-            "Overview of the open map: name, size, playable bounds, players, counts of units/doodads/points/regions/cameras/triggers/variables/data entries/strings, terrain height range, texture layers, water, problem counts and undo state.",
+            "Overview of the open map: name, size, playable bounds, players, trigger_source (sc2_editor means Strata cannot merge trigger edits into this archive), counts of units/doodads/points/regions/cameras/triggers/variables/data entries/strings, terrain height range, texture layers, water, problem counts and undo state.",
             obj(json!({}), &[]))),
         destructive(def("map_new", "New map",
             "Replace the open map with a new flat map (default 128x128, tileset Char, two user players and the standard Melee Initialization trigger). Fails if the current map has unsaved changes unless discard_changes is true.",
             obj(json!({
                 "name": string("Map name. Default \"Untitled map\"."),
+                "melee": boolean("Include the standard melee initialization trigger (default true). Use false for a blank custom game."),
+                "melee_bases": boolean("Place and assign two mirrored starts, each with eight mineral fields and two geysers. Requires melee and at least 48 × 48 cells. Defaults to false to allow manual placement. Without starts a melee game ends immediately."),
+                "base_level": int("Starting cliff level. Default 2 gives height 12.", 0, 15),
                 "width": int("Width in cells, default 128.", 16, 256),
                 "height": int("Height in cells, default 128.", 16, 256),
-                "tileset": string("Tileset id, e.g. \"Char\", \"Agria\", \"Bel'Shir\". Default \"Char\"."),
+                "tileset": string(&format!("Tileset id (default Char). Built-in choices: {}. Custom ids are also accepted.",
+                    strata_core::known::TEXTURE_FAMILIES.iter().map(|f| f.tileset).collect::<Vec<_>>().join(", "))),
                 "discard_changes": discard(),
             }), &[]))),
         destructive(def("map_open", "Open map",
@@ -183,17 +194,18 @@ fn build_defs() -> Vec<ToolDef> {
             obj(json!({"path": string("Where to save. Optional after the first save.")}), &[])),
 
         def("terrain_brush", "Sculpt or paint terrain",
-            format!("Apply a terrain brush along a path, as one undoable stroke. {xy} Consecutive points are joined into a continuous stroke. \
+            format!("Apply one undoable brush stroke or uniform rectangular fill. Give exactly one of rect, points, or x and y. {xy} Consecutive points are joined into a continuous stroke. \
 Tools: raise / lower move height by up to 4*strength units at the brush center per pass; smooth averages; flatten pulls toward `height`; noise adds roughness (seed); \
 paint / erase change texture `layer` weight (see map_summary texture_layers; add one with add_texture_layer); cliff sets cliff `level` 0..15 (each level is 2 height units; new maps are level 2 at height 12); \
 pathing sets (on: true) or clears `flags` on cells. Heights clamp to -16..64. Use passes to repeat the stroke for stronger effects. Example: {{\"tool\": \"raise\", \"points\": [[40, 40], [60, 40]], \"radius\": 8, \"strength\": 0.6}}"),
             obj(json!({
                 "tool": enumeration("Brush tool.", &["raise", "lower", "smooth", "flatten", "noise", "paint", "erase", "cliff", "pathing"]),
+                "rect": rect("Instead of a path, fill [left, bottom, right, top] once at uniform strength (default 1). Integer grid corners include boundary vertices and enclosed cells. Omit stroke options. Useful for flat bases, texture blocks and pathing lanes."),
                 "points": points("Stroke path as [[x, y], ...]. Or give x and y for a single dab."),
                 "x": num("Single dab x (instead of points)."),
                 "y": num("Single dab y (instead of points)."),
                 "radius": json!({"type": "number", "description": "Brush radius in world units, 0.5..64 (default 6).", "minimum": 0.5, "maximum": 64}),
-                "strength": json!({"type": "number", "description": "0..1 (default 0.35).", "minimum": 0, "maximum": 1}),
+                "strength": json!({"type": "number", "description": "0..1 (default 0.35 for strokes, 1 for rectangles).", "minimum": 0, "maximum": 1}),
                 "shape": enumeration("Default circle.", &["circle", "square"]),
                 "falloff": enumeration("Edge softness; default smooth. constant gives hard edges (good for cliffs, pathing, flatten).", &["constant", "linear", "smooth", "sharp"]),
                 "height": num("flatten: target height (-16..64)."),
@@ -208,12 +220,12 @@ pathing sets (on: true) or clears `flags` on cells. Heights clamp to -16..64. Us
             format!("Height min/max/mean, cliff level and texture coverage percentages, pathing percentages and water height for the whole map or a rectangle. {xy}"),
             obj(json!({"rect": rect("Optional [x0, y0, x1, y1] area.")}), &[]))),
         read(def("sample_height", "Sample terrain",
-            format!("Terrain height, cliff level and pathing flags at specific points. {xy}"),
+            format!("Height, nearest vertex cliff level and texture weights, and containing cell pathing flags at specific points. {xy}"),
             obj(json!({"points": points("Points as [[x, y], ...].")}), &["points"]))),
         def("add_texture_layer", "Add texture layer",
-            "Append a terrain texture layer (maximum 8 per map). Returns its layer index; paint it with terrain_brush tool \"paint\". Texture ids depend on the tileset, e.g. CharDirt, CharDirtDark, CharGrassDead, AgriaGrass, AgriaDirt, BelShirJungleGrass.",
+            "Append a terrain texture layer (maximum 8 per map). Returns its layer index; paint it with terrain_brush tool \"paint\". See map_summary.terrain.suggested_textures for texture ids matching the tileset.",
             obj(json!({
-                "texture": string("Texture id, e.g. \"CharDirtDark\"."),
+                "texture": string("Texture id, e.g. \"AgriaGrassGreen\"."),
                 "fill": boolean("Cover the whole map with it (default false: starts empty)."),
             }), &["texture"])),
 
@@ -279,6 +291,17 @@ pathing sets (on: true) or clears `flags` on cells. Heights clamp to -16..64. Us
                 "fov": num("Field of view in degrees, 1..170 (default 27)."),
             }), &["name", "x", "y"])),
 
+        read(def("search_trigger_functions", "Search the trigger library",
+            "Look up curated Galaxy functions before writing triggers. Returns exact function names, ordered parameter ids, types, required values, defaults and presets. Use the ids as keys in args. The event trigger handle is implicit.",
+            obj(json!({
+                "query": string("Name or words, e.g. UnitCreate, periodic, text message. Omit to browse."),
+                "kind": enumeration("Filter by use.", &["event","condition","action","function"]),
+                "returns": string("Filter by result type, e.g. point or bool."),
+                "limit": int("Maximum results (default 6).", 1, 25),
+            }), &[]))),
+        def("extend_trigger", "Append to a trigger",
+            "Append events, conditions, local variables or actions to a named trigger. Preserves existing fields and order. Uses create_trigger syntax including named args. Call get_trigger to inspect the result.",
+            obj(extend, &["name"])),
         def("create_trigger", "Create trigger",
             format!("Create a trigger (event -> conditions -> actions) that compiles to Galaxy in MapScript.galaxy. Pass the fields directly or as one `trigger` object. Check the result with get_trigger or get_galaxy_script.\n\n{TRIGGER_FORMS}"),
             obj(trigger_props(json!({"name": string("Unique trigger name.")})), &[])),
@@ -290,13 +313,13 @@ pathing sets (on: true) or clears `flags` on cells. Heights clamp to -16..64. Us
             })), &["name"])),
         destructive(def("delete_trigger", "Delete trigger", "Delete a trigger by name.", obj(json!({"name": string("Trigger name.")}), &["name"]))),
         read(def("list_triggers", "List triggers",
-            "List triggers (name, folder, enabled, event functions, condition and action counts), global variables (name, Galaxy name, type, initial value) and the custom script length.",
+            "List trigger_source, triggers (id, name, folder, enabled, events, local, condition and action counts), custom function signatures, global variables (name, Galaxy name, type, initial value) and the custom script length.",
             obj(json!({}), &[]))),
         read(def("get_trigger", "Get trigger",
             "One trigger as model JSON (editable and accepted back by update_trigger) plus the Galaxy code it compiles to.",
             obj(json!({"name": string("Trigger name.")}), &["name"]))),
         read(def("get_galaxy_script", "Get Galaxy script",
-            "The generated MapScript.galaxy as plain text: variables, custom script, trigger functions and InitMap. Pass trigger to get only that trigger's functions.",
+            "Read MapScript.galaxy as text. Maps authored in the SC2 editor show their preserved script when present. Otherwise this is generated Galaxy. Pass trigger to get one Strata trigger section.",
             obj(json!({"trigger": string("Optional trigger name.")}), &[]))),
         def("create_variable", "Create variable",
             "Add a global trigger variable. In Galaxy it is named gv_<Name>; in trigger JSON reference it as {\"var\": \"Name\"} or \"gv_Name\".",
@@ -389,7 +412,7 @@ pathing sets (on: true) or clears `flags` on cells. Heights clamp to -16..64. Us
                 "control": enumeration("Who controls the slot.", &["user", "computer", "neutral", "hostile", "open"]),
                 "color": color("Player color."),
                 "team": int("Team number 1..15.", 1, 15),
-                "start_location": {"type": ["array", "null"], "description": "Start location [x, y], or null to remove it.", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "start_location": {"type": ["array", "null"], "description": "Assign [x, y] to a placed StartLoc point (creates one there if needed). Use null to unassign without deleting the point.", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
             }), &["id"])),
         read(def("validate_map", "Validate map",
             "Check the map for problems (errors, warnings, info) such as objects outside the map, players that do not exist, trigger name clashes and missing translations.",
@@ -696,14 +719,17 @@ fn facing(a: &Args, k: &str) -> Result<Option<f32>, String> {
 }
 
 /// Join consecutive points with dabs every `radius / 3` so strokes are continuous.
-fn densify(points: &[[f32; 2]], radius: f32) -> Vec<[f32; 2]> {
+fn densify(points: &[[f32; 2]], radius: f32, max: usize) -> Result<Vec<[f32; 2]>, String> {
     let step = (radius / 3.0).max(0.25);
     let mut out = Vec::new();
     for (i, p) in points.iter().enumerate() {
         if i > 0 {
             let q = points[i - 1];
             let d = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt();
-            let n = ((d / step).ceil() as usize).min(4096);
+            let n = (d / step).ceil() as usize;
+            if out.len().saturating_add(n.max(1)) > max {
+                return Err("stroke exceeds 32768 dabs; shorten the path, increase radius or reduce passes".into());
+            }
             for s in 1..n {
                 let t = s as f32 / n as f32;
                 out.push([q[0] + (p[0] - q[0]) * t, q[1] + (p[1] - q[1]) * t]);
@@ -711,23 +737,10 @@ fn densify(points: &[[f32; 2]], radius: f32) -> Vec<[f32; 2]> {
         }
         out.push(*p);
     }
-    out
+    Ok(out)
 }
 
 fn brush_op(a: &Args) -> Result<Op, String> {
-    let radius = a.f32("radius")?.unwrap_or(6.0);
-    let strength = a.f32("strength")?.unwrap_or(0.35);
-    let mut pts = match (a.points("points")?, a.f32("x")?, a.f32("y")?) {
-        (Some(p), _, _) if !p.is_empty() => p,
-        (None, Some(x), Some(y)) => vec![[x, y]],
-        _ => return Err("give points [[x, y], ...] or x and y".into()),
-    };
-    pts = densify(&pts, radius);
-    let passes = a.int("passes", 1, 50)?.unwrap_or(1) as usize;
-    let one = pts.clone();
-    for _ in 1..passes {
-        pts.extend_from_slice(&one);
-    }
     let tool_name = a.need_str("tool")?;
     let tool = match tool_name.to_ascii_lowercase().as_str() {
         "raise" => BrushTool::Raise,
@@ -756,6 +769,28 @@ fn brush_op(a: &Args) -> Result<Op, String> {
         }
         other => return Err(format!("unknown brush tool \"{other}\"; use raise, lower, smooth, flatten, noise, paint, erase, cliff, pathing")),
     };
+    if let Some(rect) = a.rect("rect")? {
+        if ["points", "x", "y", "shape", "radius", "falloff", "passes"].iter().any(|k| a.has(k)) {
+            return Err("rect is a uniform fill; omit points, x, y, shape, radius, falloff and passes".into());
+        }
+        if rect.iter().any(|x| *x < 0.0 || x.fract() != 0.0) {
+            return Err("rect must use whole, nonnegative grid coordinates".into());
+        }
+        return Ok(Op::FillTerrain { tool, rect: rect.map(|x| x as u32), strength: a.f32("strength")?.unwrap_or(1.0) });
+    }
+    let radius = a.f32("radius")?.unwrap_or(6.0);
+    let strength = a.f32("strength")?.unwrap_or(0.35);
+    let mut pts = match (a.points("points")?, a.f32("x")?, a.f32("y")?) {
+        (Some(p), None, None) if !p.is_empty() => p,
+        (None, Some(x), Some(y)) => vec![[x, y]],
+        _ => return Err("give exactly one of points [[x, y], ...], x and y, or rect".into()),
+    };
+    if !(0.5..=64.0).contains(&radius) {
+        return Err("radius must be between 0.5 and 64".into());
+    }
+    let passes = a.int("passes", 1, 50)?.unwrap_or(1) as usize;
+    pts = densify(&pts, radius, 32_768 / passes)?;
+    pts = pts.repeat(passes);
     let shape = a
         .choice(
             "shape",
@@ -803,14 +838,7 @@ pub fn call_content(s: &Strata, name: &str, args: &Value) -> Result<Vec<Value>, 
     if name != "render_map" {
         return call(s, name, args).map(|text| vec![json!({"type": "text", "text": text})]);
     }
-    // Validate the arguments the same way as every other tool.
-    call(s, name, args)?;
-    let empty = Map::new();
-    let map = match args {
-        Value::Object(m) => m,
-        _ => &empty,
-    };
-    let mut out = s.query(name, render_query(&Args(map))?)?;
+    let mut out = s.query(name, render_query(&checked_args(name, args)?)?)?;
     let png = out
         .value
         .as_object_mut()
@@ -902,16 +930,15 @@ fn render(out: Outcome) -> String {
     serde_json::to_string_pretty(&v).unwrap_or_default()
 }
 
-/// Run a tool. Returns the text content for the MCP result.
-pub fn call(s: &Strata, name: &str, args: &Value) -> Result<String, CallError> {
+fn checked_args<'a>(name: &str, args: &'a Value) -> Result<Args<'a>, CallError> {
     let def = defs()
         .iter()
         .find(|d| d.name == name)
         .ok_or_else(|| CallError::UnknownTool(name.to_owned()))?;
-    let empty = Map::new();
+    static EMPTY: OnceLock<Map<String, Value>> = OnceLock::new();
     let map = match args {
         Value::Object(m) => m,
-        Value::Null => &empty,
+        Value::Null => EMPTY.get_or_init(Map::new),
         _ => return Err("arguments must be a JSON object".into()),
     };
     if let Some(props) = def.schema.get("properties").and_then(Value::as_object) {
@@ -928,7 +955,12 @@ pub fn call(s: &Strata, name: &str, args: &Value) -> Result<String, CallError> {
             )));
         }
     }
-    let a = Args(map);
+    Ok(Args(map))
+}
+
+/// Run a tool. Returns the text content for the MCP result.
+pub fn call(s: &Strata, name: &str, args: &Value) -> Result<String, CallError> {
+    let a = checked_args(name, args)?;
     let op = |op: Op| {
         s.run(name, LinkKind::Op(op))
             .map(render)
@@ -939,16 +971,29 @@ pub fn call(s: &Strata, name: &str, args: &Value) -> Result<String, CallError> {
     match name {
         "editor_status" => Ok(serde_json::to_string_pretty(&s.status()).unwrap_or_default()),
         "map_summary" => query(Query::Summary),
+        "search_trigger_functions" => search_trigger_functions(&a),
+        "preview_edits" => query(Query::PreviewEdits { steps: parse_steps(&a)? }),
+        "apply_edits" => {
+            let steps = parse_steps(&a)?;
+            let label = a.str("label")?.unwrap_or_else(|| format!("Apply {} edits", steps.len()));
+            op(Op::Batch { label, steps })
+        }
         "map_new" => {
             let w = a.int("width", 16, 256)?.unwrap_or(128) as u32;
             let h = a.int("height", 16, 256)?.unwrap_or(128) as u32;
-            let mut doc = MapDocument::new(
+            let melee = a.bool("melee")?.unwrap_or(true);
+            let mut doc = MapDocument::new_flat(
                 a.str("name")?.unwrap_or_else(|| "Untitled map".into()),
-                w,
-                h,
+                w, h, a.int("base_level", 0, 15)?.unwrap_or(2) as u8, melee,
             );
+            if a.bool("melee_bases")?.unwrap_or(false) {
+                if !melee {
+                    return Err("melee_bases requires melee: true".into());
+                }
+                doc.seed_melee_bases()?;
+            }
             if let Some(t) = a.str("tileset")? {
-                doc.info.tileset = t;
+                doc.set_starting_tileset(&t);
             }
             Ok(render(s.new_map(
                 doc,
@@ -961,55 +1006,11 @@ pub fn call(s: &Strata, name: &str, args: &Value) -> Result<String, CallError> {
         )?)),
         "map_save" => Ok(render(s.save(a.str("path")?.map(PathBuf::from))?)),
 
-        "terrain_brush" => op(brush_op(&a)?),
         "terrain_stats" => query(Query::TerrainStats {
             rect: a.rect("rect")?,
         }),
         "sample_height" => query(Query::SampleHeight {
             points: a.points("points")?.ok_or("\"points\" is required")?,
-        }),
-        "add_texture_layer" => op(Op::AddTextureLayer {
-            texture: a.need_str("texture")?,
-            fill: a.bool("fill")?.unwrap_or(false),
-        }),
-
-        "place_object" => {
-            let kind = a.choice("kind", &KINDS)?.unwrap_or(ObjectKind::Unit);
-            op(Op::PlaceObject {
-                kind,
-                type_id: a.str("type_id")?.unwrap_or_default(),
-                x: a.need_f32("x")?,
-                y: a.need_f32("y")?,
-                player: a.int("player", 0, 15)?.map(|p| p as u8),
-                rotation: facing(&a, "facing")?.unwrap_or(0.0),
-                name: a.str("name")?.unwrap_or_default(),
-            })
-        }
-        "move_object" => op(Op::MoveObject {
-            id: a.need_int("id", 1, u32::MAX as i64)? as u32,
-            x: a.need_f32("x")?,
-            y: a.need_f32("y")?,
-        }),
-        "set_object_property" => {
-            let scale = match a.get("scale") {
-                None => None,
-                Some(v) if v.is_number() => {
-                    let f = v.as_f64().unwrap_or(1.0) as f32;
-                    Some([f, f, f])
-                }
-                Some(_) => a.floats("scale", 3)?.map(|v| [v[0], v[1], v[2]]),
-            };
-            op(Op::SetObjectProperty {
-                id: a.need_int("id", 1, u32::MAX as i64)? as u32,
-                player: a.int("player", 0, 15)?.map(|p| p as u8),
-                rotation: facing(&a, "facing")?,
-                scale,
-                name: a.str("name")?,
-                type_id: a.str("type_id")?,
-            })
-        }
-        "delete_objects" => op(Op::DeleteObjects {
-            ids: a.ids("ids")?.ok_or("\"ids\" is required")?,
         }),
         "list_objects" => query(Query::ListObjects {
             kind: a.choice("kind", &KINDS)?,
@@ -1021,44 +1022,7 @@ pub fn call(s: &Strata, name: &str, args: &Value) -> Result<String, CallError> {
             limit: a.int("limit", 1, 5000)?.map(|l| l as usize),
         }),
 
-        "create_region" => op(Op::CreateRegion {
-            name: a.need_str("name")?,
-            shape: region_shape(&a)?,
-            color: a.color("color")?,
-        }),
-        "delete_region" => op(Op::DeleteRegion {
-            name: a.need_str("name")?,
-        }),
         "list_regions" => query(Query::ListRegions),
-        "create_camera" => op(Op::CreateCamera {
-            name: a.need_str("name")?,
-            x: a.need_f32("x")?,
-            y: a.need_f32("y")?,
-            distance: a.f32("distance")?,
-            pitch: a.f32("pitch")?,
-            yaw: a.f32("yaw")?,
-            fov: a.f32("fov")?,
-        }),
-
-        "create_trigger" => op(Op::CreateTrigger {
-            trigger: trigger_arg(&a, None, &[])?,
-        }),
-        "update_trigger" => {
-            let old = a.need_str("name")?;
-            let mut t = trigger_arg(&a, Some(&old), &["name", "new_name"])?;
-            if let Some(n) = a.str("new_name")? {
-                t.name = n;
-            } else if !a.has("trigger") {
-                t.name = old.clone();
-            }
-            op(Op::UpdateTrigger {
-                name: old,
-                trigger: t,
-            })
-        }
-        "delete_trigger" => op(Op::DeleteTrigger {
-            name: a.need_str("name")?,
-        }),
         "list_triggers" => query(Query::ListTriggers),
         "get_trigger" => query(Query::GetTrigger {
             name: a.need_str("name")?,
@@ -1077,49 +1041,11 @@ pub fn call(s: &Strata, name: &str, args: &Value) -> Result<String, CallError> {
                 .unwrap_or_default();
             Ok(format!("// target: {}\n{script}", out.target.as_str()))
         }
-        "create_variable" => op(Op::CreateVariable {
-            name: a.need_str("name")?,
-            ty: trigger_json::parse_type(&a.need_str("type")?),
-            array_len: a.int("array_len", 1, 65536)?.map(|n| n as u32),
-            initial: a
-                .get("initial")
-                .map(trigger_json::parse_expr)
-                .transpose()
-                .map_err(|e| format!("initial: {e}"))?,
-            comment: a.str("comment")?.unwrap_or_default(),
-        }),
-        "delete_variable" => op(Op::DeleteVariable {
-            name: a.need_str("name")?,
-        }),
-        "set_custom_script" => op(Op::SetCustomScript {
-            script: a.need_str("script")?,
-            append: a.bool("append")?.unwrap_or(false),
-        }),
-
-        "set_string" => op(Op::SetString {
-            key: a.need_str("key")?,
-            value: a.need_str("value")?,
-            locale: a
-                .str("locale")?
-                .unwrap_or_else(|| strata_core::strings::DEFAULT_LOCALE.into()),
-        }),
         "get_strings" => query(Query::GetStrings {
             locale: a.str("locale")?,
             prefix: a.str("prefix")?,
             search: a.str("search")?,
             limit: a.int("limit", 1, 5000)?.map(|l| l as usize),
-        }),
-        "set_data_field" => op(Op::SetDataField {
-            file: a.str("file")?.unwrap_or_default(),
-            class: a.need_str("class")?,
-            id: a.need_str("id")?,
-            field: a.need_str("field")?,
-            value: match a.get("value") {
-                Some(Value::String(v)) => v.clone(),
-                Some(v @ (Value::Number(_) | Value::Bool(_))) => v.to_string(),
-                _ => return Err("\"value\" is required (text such as \"55\")".into()),
-            },
-            parent: a.str("parent")?,
         }),
         "list_data" => query(Query::ListData {
             kind: catalog_kind(&a)?,
@@ -1153,52 +1079,6 @@ pub fn call(s: &Strata, name: &str, args: &Value) -> Result<String, CallError> {
             Ok(serde_json::to_string_pretty(&v).unwrap_or_default())
         }
 
-        "set_map_info" => {
-            let playable = match a.floats("playable", 4)? {
-                Some(p) if p.iter().all(|v| *v >= 0.0 && v.fract() == 0.0) => {
-                    Some([p[0] as u32, p[1] as u32, p[2] as u32, p[3] as u32])
-                }
-                Some(_) => {
-                    return Err(
-                        "\"playable\" must be 4 whole numbers [left, bottom, right, top]".into(),
-                    )
-                }
-                None => None,
-            };
-            op(Op::SetMapInfo {
-                name: a.str("name")?,
-                description: a.str("description")?,
-                author: a.str("author")?,
-                playable,
-            })
-        }
-        "set_player" => {
-            let races = [
-                ("terran", Race::Terran),
-                ("protoss", Race::Protoss),
-                ("zerg", Race::Zerg),
-                ("random", Race::Random),
-                ("neutral", Race::Neutral),
-            ];
-            let controls = [
-                ("user", PlayerControl::User),
-                ("computer", PlayerControl::Computer),
-                ("neutral", PlayerControl::Neutral),
-                ("hostile", PlayerControl::Hostile),
-                ("open", PlayerControl::Open),
-            ];
-            let clear = a.0.get("start_location").is_some_and(Value::is_null);
-            op(Op::SetPlayer {
-                id: a.need_int("id", 1, 15)? as u8,
-                name: a.str("name")?,
-                race: a.choice("race", &races)?,
-                control: a.choice("control", &controls)?,
-                color: a.color("color")?,
-                team: a.int("team", 1, 15)?.map(|t| t as u8),
-                start_location: a.point("start_location")?,
-                clear_start_location: clear,
-            })
-        }
         "validate_map" => query(Query::Validate),
         "undo" | "redo" => {
             let steps = a.int("steps", 1, 50)?.unwrap_or(1);
@@ -1247,6 +1127,232 @@ pub fn call(s: &Strata, name: &str, args: &Value) -> Result<String, CallError> {
             from: a.point("from")?.ok_or("\"from\" is required: [x, y]")?,
             to: a.point("to")?.ok_or("\"to\" is required: [x, y]")?,
         }),
+        "test_in_game" => Ok(render(s.test_in_game()?)),
+        _ => op(parse_edit(name, a)?),
+    }
+}
+
+fn parse_steps(a: &Args) -> Result<Vec<Op>, CallError> {
+    let steps = a.get("steps").and_then(Value::as_array)
+        .filter(|v| (1..=MAX_BATCH_STEPS).contains(&v.len()))
+        .ok_or_else(|| format!("provide 1..={MAX_BATCH_STEPS} steps with tool and arguments"))?;
+    let step = |v: &Value| {
+        let m = v.as_object().ok_or("expected {tool, arguments}")?;
+        if let Some(key) = m.keys().find(|k| !matches!(k.as_str(), "tool" | "arguments")) {
+            return Err(format!("unknown step field {key}").into());
+        }
+        let name = m.get("tool").and_then(Value::as_str).ok_or("tool must be a string")?;
+        let args = m.get("arguments").filter(|v| v.is_object()).ok_or("arguments must be an object")?;
+        parse_edit(name, checked_args(name, args)?)
+    };
+    steps.iter().enumerate().map(|(i, v)| step(v).map_err(|e| {
+        let reason = match e {
+            CallError::UnknownTool(name) => format!("unknown tool {name}"),
+            CallError::Failed(reason) => reason,
+        };
+        CallError::Failed(format!("steps[{i}]: {reason}"))
+    })).collect()
+}
+
+fn search_trigger_functions(a: &Args) -> Result<String, CallError> {
+    use strata_core::trigger_lib::{self, FnKind};
+    let query = a.str("query")?.unwrap_or_default();
+    let kind = a.choice("kind", &[("event", FnKind::Event), ("condition", FnKind::Condition),
+        ("action", FnKind::Action), ("function", FnKind::Function)])?;
+    let returns = a.str("returns")?;
+    let limit = a.int("limit", 1, 25)?.unwrap_or(6) as usize;
+    let mut hits = trigger_lib::search(&query, |f| {
+        kind.is_none_or(|k| k == f.kind) && returns.as_ref().is_none_or(|ty| f.ret.eq_ignore_ascii_case(ty))
+    });
+    hits.sort_by_key(|f| !f.name.eq_ignore_ascii_case(query.trim()));
+    let functions: Vec<_> = hits.iter().take(limit).map(|f| {
+        let params: Vec<_> = f.params.iter().map(|p| {
+            let mut param = json!({"id":p.id, "label":p.label, "type":p.ty});
+            if let Some(default) = p.default.to_expr() {
+                param["default"] = json!(default);
+            } else {
+                param["required"] = json!(true);
+            }
+            if !p.link.is_empty() { param["link"] = json!(p.link); }
+            if !p.presets.is_empty() { param["presets"] = json!(p.presets); }
+            if p.bits { param["bit_flags"] = json!(true); }
+            param
+        }).collect();
+        json!({"function":f.name,"label":f.label,"kind":f.kind.label().to_lowercase(),
+               "category":f.category,"returns":f.ret,"description":f.desc,"params":params})
+    }).collect();
+    Ok(json!({"matches":hits.len(), "functions":functions}).to_string())
+}
+
+/// Only undoable document changes belong here. Never run a host command,
+/// file operation, query or another batch on behalf of a step.
+fn parse_edit(name: &str, a: Args<'_>) -> Result<Op, CallError> {
+    match name {
+        "terrain_brush" => Ok(brush_op(&a)?),
+        "add_texture_layer" => Ok(Op::AddTextureLayer {
+            texture: a.need_str("texture")?,
+            fill: a.bool("fill")?.unwrap_or(false),
+        }),
+
+        "place_object" => {
+            let kind = a.choice("kind", &KINDS)?.unwrap_or(ObjectKind::Unit);
+            Ok(Op::PlaceObject {
+                kind,
+                type_id: a.str("type_id")?.unwrap_or_default(),
+                x: a.need_f32("x")?,
+                y: a.need_f32("y")?,
+                player: a.int("player", 0, 15)?.map(|p| p as u8),
+                rotation: facing(&a, "facing")?.unwrap_or(0.0),
+                name: a.str("name")?.unwrap_or_default(),
+            })
+        }
+        "move_object" => Ok(Op::MoveObject {
+            id: a.need_int("id", 1, u32::MAX as i64)? as u32,
+            x: a.need_f32("x")?,
+            y: a.need_f32("y")?,
+        }),
+        "set_object_property" => {
+            let scale = match a.get("scale") {
+                None => None,
+                Some(v) if v.is_number() => {
+                    let f = v.as_f64().unwrap_or(1.0) as f32;
+                    Some([f, f, f])
+                }
+                Some(_) => a.floats("scale", 3)?.map(|v| [v[0], v[1], v[2]]),
+            };
+            Ok(Op::SetObjectProperty {
+                id: a.need_int("id", 1, u32::MAX as i64)? as u32,
+                player: a.int("player", 0, 15)?.map(|p| p as u8),
+                rotation: facing(&a, "facing")?,
+                scale,
+                name: a.str("name")?,
+                type_id: a.str("type_id")?,
+            })
+        }
+        "delete_objects" => Ok(Op::DeleteObjects {
+            ids: a.ids("ids")?.ok_or("\"ids\" is required")?,
+        }),
+        "create_region" => Ok(Op::CreateRegion {
+            name: a.need_str("name")?,
+            shape: region_shape(&a)?,
+            color: a.color("color")?,
+        }),
+        "delete_region" => Ok(Op::DeleteRegion {
+            name: a.need_str("name")?,
+        }),
+        "create_camera" => Ok(Op::CreateCamera {
+            name: a.need_str("name")?,
+            x: a.need_f32("x")?,
+            y: a.need_f32("y")?,
+            distance: a.f32("distance")?,
+            pitch: a.f32("pitch")?,
+            yaw: a.f32("yaw")?,
+            fov: a.f32("fov")?,
+        }),
+
+        "create_trigger" => Ok(Op::CreateTrigger {
+            trigger: trigger_arg(&a, None, &[])?,
+        }),
+        "update_trigger" => {
+            let old = a.need_str("name")?;
+            let mut t = trigger_arg(&a, Some(&old), &["name", "new_name"])?;
+            if let Some(n) = a.str("new_name")? {
+                t.name = n;
+            } else if !a.has("trigger") {
+                t.name = old.clone();
+            }
+            Ok(Op::UpdateTrigger {
+                name: old,
+                trigger: t,
+            })
+        }
+        "delete_trigger" => Ok(Op::DeleteTrigger {
+            name: a.need_str("name")?,
+        }),
+        "create_variable" => Ok(Op::CreateVariable {
+            name: a.need_str("name")?,
+            ty: trigger_json::parse_type(&a.need_str("type")?),
+            array_len: a.int("array_len", 1, 65536)?.map(|n| n as u32),
+            initial: a
+                .get("initial")
+                .map(trigger_json::parse_expr)
+                .transpose()
+                .map_err(|e| format!("initial: {e}"))?,
+            comment: a.str("comment")?.unwrap_or_default(),
+        }),
+        "delete_variable" => Ok(Op::DeleteVariable {
+            name: a.need_str("name")?,
+        }),
+        "set_custom_script" => Ok(Op::SetCustomScript {
+            script: a.need_str("script")?,
+            append: a.bool("append")?.unwrap_or(false),
+        }),
+
+        "set_string" => Ok(Op::SetString {
+            key: a.need_str("key")?,
+            value: a.need_str("value")?,
+            locale: a
+                .str("locale")?
+                .unwrap_or_else(|| strata_core::strings::DEFAULT_LOCALE.into()),
+        }),
+        "set_data_field" => Ok(Op::SetDataField {
+            file: a.str("file")?.unwrap_or_default(),
+            class: a.need_str("class")?,
+            id: a.need_str("id")?,
+            field: a.need_str("field")?,
+            value: match a.get("value") {
+                Some(Value::String(v)) => v.clone(),
+                Some(v @ (Value::Number(_) | Value::Bool(_))) => v.to_string(),
+                _ => return Err("\"value\" is required (text such as \"55\")".into()),
+            },
+            parent: a.str("parent")?,
+        }),
+        "set_map_info" => {
+            let playable = match a.floats("playable", 4)? {
+                Some(p) if p.iter().all(|v| *v >= 0.0 && v.fract() == 0.0) => {
+                    Some([p[0] as u32, p[1] as u32, p[2] as u32, p[3] as u32])
+                }
+                Some(_) => {
+                    return Err(
+                        "\"playable\" must be 4 whole numbers [left, bottom, right, top]".into(),
+                    )
+                }
+                None => None,
+            };
+            Ok(Op::SetMapInfo {
+                name: a.str("name")?,
+                description: a.str("description")?,
+                author: a.str("author")?,
+                playable,
+            })
+        }
+        "set_player" => {
+            let races = [
+                ("terran", Race::Terran),
+                ("protoss", Race::Protoss),
+                ("zerg", Race::Zerg),
+                ("random", Race::Random),
+                ("neutral", Race::Neutral),
+            ];
+            let controls = [
+                ("user", PlayerControl::User),
+                ("computer", PlayerControl::Computer),
+                ("neutral", PlayerControl::Neutral),
+                ("hostile", PlayerControl::Hostile),
+                ("open", PlayerControl::Open),
+            ];
+            let clear = a.0.get("start_location").is_some_and(Value::is_null);
+            Ok(Op::SetPlayer {
+                id: a.need_int("id", 1, 15)? as u8,
+                name: a.str("name")?,
+                race: a.choice("race", &races)?,
+                control: a.choice("control", &controls)?,
+                color: a.color("color")?,
+                team: a.int("team", 1, 15)?.map(|t| t as u8),
+                start_location: a.point("start_location")?,
+                clear_start_location: clear,
+            })
+        }
         "place_objects" => {
             let items = match a.get("objects") {
                 Some(Value::Array(v)) if !v.is_empty() => v,
@@ -1273,7 +1379,7 @@ pub fn call(s: &Strata, name: &str, args: &Value) -> Result<String, CallError> {
                     name: o.str("name").map_err(at)?.unwrap_or_default(),
                 });
             }
-            op(Op::PlaceObjects { objects })
+            Ok(Op::PlaceObjects { objects })
         }
         "scatter_objects" => {
             let type_ids = match a.get("type_ids") {
@@ -1281,7 +1387,7 @@ pub fn call(s: &Strata, name: &str, args: &Value) -> Result<String, CallError> {
                 Some(Value::String(t)) => vec![t.clone()],
                 _ => return Err("\"type_ids\" is required, e.g. [\"CharRock01\"]".into()),
             };
-            op(Op::Scatter {
+            Ok(Op::Scatter {
                 kind: a.choice("kind", &KINDS)?,
                 type_ids,
                 region: a.str("region")?,
@@ -1309,14 +1415,16 @@ pub fn call(s: &Strata, name: &str, args: &Value) -> Result<String, CallError> {
                 Some(Value::Array(v)) => Some(
                     v.iter()
                         .map(|p| {
-                            let n: Vec<u8> = p.as_array().into_iter().flatten().filter_map(Value::as_u64).map(|x| x as u8).collect();
-                            <[u8; 2]>::try_from(n).map_err(|_| "players must be pairs like [[1, 2], [3, 4]]".to_owned())
+                            let err = "players must be pairs of integer ids 0..15, e.g. [[1, 2], [3, 4]]";
+                            let pair = p.as_array().filter(|v| v.len() == 2).ok_or(err)?;
+                            let id = |v: &Value| v.as_u64().filter(|n| *n <= 15).map(|n| n as u8).ok_or(err);
+                            Ok::<_, &str>([id(&pair[0])?, id(&pair[1])?])
                         })
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
                 Some(_) => return Err("players must be pairs like [[1, 2], [3, 4]]".into()),
             };
-            op(Op::Mirror {
+            Ok(Op::Mirror {
                 symmetry,
                 keep,
                 players,
@@ -1324,42 +1432,46 @@ pub fn call(s: &Strata, name: &str, args: &Value) -> Result<String, CallError> {
                 objects: a.bool("objects")?.unwrap_or(true),
             })
         }
-        "make_ramp" => op(Op::Ramp {
+        "make_ramp" => Ok(Op::Ramp {
             from: a.point("from")?.ok_or("\"from\" is required: [x, y]")?,
             to: a.point("to")?.ok_or("\"to\" is required: [x, y]")?,
             width: a.f32("width")?.unwrap_or(4.0),
         }),
-        "delete_camera" => op(Op::DeleteCamera {
+        "delete_camera" => Ok(Op::DeleteCamera {
             name: a.need_str("name")?,
         }),
-        "update_region" => op(Op::UpdateRegion {
+        "update_region" => Ok(Op::UpdateRegion {
             name: a.need_str("name")?,
             new_name: a.str("new_name")?,
             shape: if ["rect", "circle", "polygon"].iter().any(|k| a.has(k)) { Some(region_shape(&a)?) } else { None },
             color: a.color("color")?,
             offset: a.point("offset")?,
         }),
-        "delete_data" => op(Op::DeleteData {
+        "delete_data" => Ok(Op::DeleteData {
             class: a.need_str("class")?,
             id: a.need_str("id")?,
             force: a.bool("force")?.unwrap_or(false),
         }),
-        "delete_data_field" => op(Op::DeleteDataField {
+        "delete_data_field" => Ok(Op::DeleteDataField {
             class: a.need_str("class")?,
             id: a.need_str("id")?,
             field: a.need_str("field")?,
         }),
-        "delete_string" => op(Op::DeleteString {
+        "delete_string" => Ok(Op::DeleteString {
             key: a.need_str("key")?,
             locale: a.str("locale")?,
         }),
-        "set_trigger_enabled" => op(Op::SetTriggerEnabled {
+        "set_trigger_enabled" => Ok(Op::SetTriggerEnabled {
             name: a.need_str("name")?,
             enabled: a.bool("enabled")?,
             initially_on: a.bool("initially_on")?,
         }),
-        "test_in_game" => Ok(render(s.test_in_game()?)),
-        _ => Err(CallError::UnknownTool(name.to_owned())),
+        "extend_trigger" => {
+            let name = a.need_str("name")?;
+            let t = trigger_arg(&a, Some(&name), &["name"])?;
+            Ok(Op::ExtendTrigger { name, events: t.events, actions: t.actions, conditions: t.conditions, locals: t.locals })
+        }
+        _ => Err(format!("{name} is not an undoable edit tool").into()),
     }
 }
 
@@ -1493,7 +1605,7 @@ mod tests {
 
     #[test]
     fn densify_joins_points() {
-        let d = densify(&[[0.0, 0.0], [6.0, 0.0]], 6.0);
+        let d = densify(&[[0.0, 0.0], [6.0, 0.0]], 6.0, 100).unwrap();
         assert_eq!(d.first(), Some(&[0.0, 0.0]));
         assert_eq!(d.last(), Some(&[6.0, 0.0]));
         assert!(d.len() >= 4);

@@ -3,29 +3,22 @@
 //! Either the full model (`strata_core::triggers::Trigger` as serde JSON) or a
 //! simplified form written for people and AI clients:
 //!
-//! ```json
-//! {"name": "Spawn wave",
-//!  "events": [{"function": "TriggerAddEventTimePeriodic", "args": [30.0, "c_timeGame"]}],
-//!  "conditions": ["gv_wave < 10"],
-//!  "actions": [
-//!    {"function": "UnitCreate", "args": [5, "\"Zergling\"", 0, 2, {"point": "Spawn"}, 270.0]},
-//!    {"set": "wave", "value": "gv_wave + 1"},
-//!    {"if": "gv_wave == 10", "then": [{"function": "UIDisplayMessage", "args": ["PlayerGroupAll()", "c_messageAreaSubtitle", {"text": "Msg/Final"}]}]}
-//!  ]}
-//! ```
+//! The tested example in `examples/wave.json` shows a complete trigger with
+//! named arguments, a local variable, and a reference to a placed point.
 //!
 //! Strings are Galaxy source: integers, decimals, `true`/`false`, `c_*`
 //! presets and `"quoted"` strings become structured values; anything else is
 //! kept verbatim. Objects pick a specific form (see [`parse_expr`]).
 
 use serde_json::{Map, Value};
-use strata_core::triggers::{Call, Expr, GalaxyType, Literal, Stmt, Trigger, TriggerId};
+use strata_core::trigger_lib;
+use strata_core::triggers::{Call, Expr, GalaxyType, Literal, Stmt, Trigger, TriggerId, Variable};
 
-const MODEL_EXPR_KEYS: [&str; 8] = [
-    "Literal", "Variable", "Call", "Preset", "Placed", "Binary", "Not", "Raw",
+const MODEL_EXPR_KEYS: [&str; 10] = [
+    "Literal", "Variable", "Call", "Preset", "Placed", "Binary", "Not", "Raw", "Trigger", "Element",
 ];
-const MODEL_STMT_KEYS: [&str; 9] = [
-    "Call", "Set", "If", "While", "For", "Wait", "Return", "Comment", "Raw",
+const MODEL_STMT_KEYS: [&str; 14] = [
+    "Call", "Set", "If", "While", "For", "Wait", "Return", "Comment", "Raw", "Disabled", "Switch", "ForEachUnit", "ForEachPlayer", "ReturnValue",
 ];
 
 fn single_key<'a>(o: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
@@ -86,11 +79,31 @@ fn galaxy_token(s: &str) -> Expr {
     Expr::Raw(t.to_owned())
 }
 
-fn args(o: &Map<String, Value>) -> Result<Vec<Expr>, String> {
+fn fields(o: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
+    if let Some(key) = o.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(format!("unknown field \"{key}\"; expected {}", allowed.join(", ")));
+    }
+    Ok(())
+}
+
+fn args(o: &Map<String, Value>, name: &str) -> Result<Vec<Expr>, String> {
     match o.get("args") {
         None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(a)) => a.iter().map(parse_expr).collect(),
-        Some(_) => Err("args must be an array".into()),
+        Some(Value::Array(a)) => a.iter().enumerate().map(|(i, v)| {
+            parse_expr(v).map_err(|e| format!("{name}.args[{i}]: {e}"))
+        }).collect(),
+        Some(Value::Object(values)) => {
+            let spec = trigger_lib::get(name).ok_or_else(|| {
+                format!("No signature for {name}. Use search_trigger_functions or pass positional args as an array.")
+            })?;
+            let keys: Vec<_> = spec.params.iter().map(|p| p.id).collect();
+            fields(values, &keys).map_err(|e| format!("{name}.args: {e}"))?;
+            spec.params.iter().map(|p| match values.get(p.id) {
+                Some(v) => parse_expr(v).map_err(|e| format!("{name}.args.{}: {e}", p.id)),
+                None => p.default.to_expr().ok_or_else(|| format!("{name}.args.{} is required ({})", p.id, p.ty)),
+            }).collect()
+        }
+        Some(_) => Err("args must be an array or an object keyed by parameter id".into()),
     }
 }
 
@@ -125,7 +138,15 @@ pub fn parse_expr(v: &Value) -> Result<Expr, String> {
             if o.contains_key("function") || o.contains_key("call") {
                 return Ok(Expr::Call(parse_call(v)?));
             }
+            if o.contains_key("var") && o.contains_key("index") {
+                fields(o, &["var", "index"])?;
+                return Ok(Expr::Element {
+                    variable: str_field(o, "var")?.to_owned(),
+                    index: Box::new(parse_expr(&o["index"])?),
+                });
+            }
             if let Some(op) = o.get("op") {
+                fields(o, &["op", "lhs", "rhs"])?;
                 let op = op
                     .as_str()
                     .ok_or("\"op\" must be a string such as \"==\" or \"+\"")?;
@@ -200,11 +221,12 @@ pub fn parse_call(v: &Value) -> Result<Call, String> {
         Value::String(s) if is_ident(s.trim()) => Ok(Call { function: s.trim().to_owned(), args: Vec::new() }),
         Value::String(s) => Err(format!("\"{s}\" is not a function name; write calls as {{\"function\": \"Name\", \"args\": [...]}}")),
         Value::Object(o) => {
+            fields(o, &[if o.contains_key("function") { "function" } else { "call" }, "args"])?;
             let f = o.get("function").or_else(|| o.get("call")).and_then(Value::as_str).ok_or("a call needs \"function\": \"Name\"")?;
             if !is_ident(f) {
                 return Err(format!("\"{f}\" is not a valid Galaxy function name"));
             }
-            Ok(Call { function: f.to_owned(), args: args(o)? })
+            Ok(Call { function: f.to_owned(), args: args(o, f)? })
         }
         _ => Err(format!("cannot read call {v}")),
     }
@@ -213,7 +235,9 @@ pub fn parse_call(v: &Value) -> Result<Call, String> {
 fn block(v: Option<&Value>, what: &str) -> Result<Vec<Stmt>, String> {
     match v {
         None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(a)) => a.iter().map(parse_stmt).collect(),
+        Some(Value::Array(a)) => a.iter().enumerate().map(|(i, v)| {
+            parse_stmt(v).map_err(|e| format!("{what}[{i}]: {e}"))
+        }).collect(),
         Some(one @ (Value::Object(_) | Value::String(_))) => Ok(vec![parse_stmt(one)?]),
         Some(_) => Err(format!("\"{what}\" must be an array of actions")),
     }
@@ -235,6 +259,8 @@ pub fn parse_stmt(v: &Value) -> Result<Stmt, String> {
             if t.eq_ignore_ascii_case("return") || t == "return;" {
                 return Ok(Stmt::Return);
             }
+            if t.eq_ignore_ascii_case("break") { return Ok(Stmt::Break); }
+            if t.eq_ignore_ascii_case("continue") { return Ok(Stmt::Continue); }
             if is_ident(t) {
                 return Ok(Stmt::Call(Call {
                     function: t.to_owned(),
@@ -256,6 +282,7 @@ pub fn parse_stmt(v: &Value) -> Result<Stmt, String> {
                 return Ok(Stmt::Call(parse_call(v)?));
             }
             if let Some(var) = o.get("set") {
+                fields(o, &["set", "value", "index"])?;
                 let variable = var
                     .as_str()
                     .ok_or("\"set\" must be a variable name")?
@@ -265,6 +292,7 @@ pub fn parse_stmt(v: &Value) -> Result<Stmt, String> {
                 return Ok(Stmt::Set { variable, value, index });
             }
             if let Some(cond) = o.get("if") {
+                fields(o, &["if", "then", "else"])?;
                 return Ok(Stmt::If {
                     cond: parse_expr(cond)?,
                     then: block(o.get("then"), "then")?,
@@ -272,12 +300,14 @@ pub fn parse_stmt(v: &Value) -> Result<Stmt, String> {
                 });
             }
             if let Some(cond) = o.get("while") {
+                fields(o, &["while", "do"])?;
                 return Ok(Stmt::While {
                     cond: parse_expr(cond)?,
                     body: block(o.get("do"), "do")?,
                 });
             }
             if let Some(var) = o.get("for") {
+                fields(o, &["for", "from", "to", "step", "do"])?;
                 let variable = var
                     .as_str()
                     .ok_or("\"for\" must be a variable name")?
@@ -292,6 +322,12 @@ pub fn parse_stmt(v: &Value) -> Result<Stmt, String> {
                     step,
                     body: block(o.get("do"), "do")?,
                 });
+            }
+            if let Some(key) = ["wait", "comment", "raw", "return", "disabled"].into_iter().find(|k| o.contains_key(*k)) {
+                fields(o, &[key])?;
+            }
+            if let Some(s) = o.get("disabled") {
+                return Ok(Stmt::Disabled(Box::new(parse_stmt(s)?)));
             }
             if let Some(w) = o.get("wait") {
                 return Ok(Stmt::Wait(parse_expr(w)?));
@@ -329,18 +365,33 @@ fn list<T>(
     }
 }
 
+fn parse_local(v: &Value) -> Result<Variable, String> {
+    let o = v.as_object().ok_or("expected a variable object with name and type")?;
+    if o.contains_key("ty") {
+        fields(o, &["name", "ty", "initial", "array_len", "comment"])?;
+        return serde_json::from_value(v.clone()).map_err(|e| e.to_string());
+    }
+    fields(o, &["name", "type", "initial", "array_len", "comment"])?;
+    let name = str_field(o, "name")?.trim();
+    let ty = str_field(o, "type")?.trim();
+    if name.is_empty() || !is_ident(ty) {
+        return Err("a local needs a name and a Galaxy type, e.g. int".into());
+    }
+    let mut var = Variable::new(name, parse_type(ty));
+    var.initial = o.get("initial").map(parse_expr).transpose()?;
+    if let Some(len) = o.get("array_len") {
+        var.array_len = Some(len.as_u64().filter(|n| (1..=65536).contains(n))
+            .ok_or("array_len must be 1..65536")? as u32);
+    }
+    if o.contains_key("comment") { var.comment = str_field(o, "comment")?.into(); }
+    Ok(var)
+}
+
 /// Parse a trigger in model or simplified form. `default_name` fills in a
 /// missing name (update_trigger keeps the old name by default).
 pub fn parse_trigger(v: &Value, default_name: Option<&str>) -> Result<Trigger, String> {
     let o = v.as_object().ok_or("trigger must be a JSON object")?;
-    let looks_like_model =
-        o.contains_key("initially_on") && o.contains_key("id") && o.contains_key("comment");
-    if looks_like_model {
-        if let Ok(t) = serde_json::from_value::<Trigger>(v.clone()) {
-            return Ok(t);
-        }
-    }
-    const KEYS: [&str; 8] = [
+    const KEYS: [&str; 9] = [
         "name",
         "comment",
         "enabled",
@@ -348,12 +399,13 @@ pub fn parse_trigger(v: &Value, default_name: Option<&str>) -> Result<Trigger, S
         "events",
         "conditions",
         "actions",
+        "locals",
         "id",
     ];
     if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
         return Err(format!(
             "unknown trigger field \"{k}\"; use {}",
-            KEYS[..7].join(", ")
+            KEYS[..8].join(", ")
         ));
     }
     let name = match o.get("name") {
@@ -369,11 +421,13 @@ pub fn parse_trigger(v: &Value, default_name: Option<&str>) -> Result<Trigger, S
         Some(_) => Err(format!("\"{k}\" must be true or false")),
     };
     let mut t = Trigger::new(TriggerId(0), name);
-    t.comment = o
-        .get("comment")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+    if o.contains_key("comment") {
+        t.comment = str_field(o, "comment")?.to_owned();
+    }
+    if let Some(id) = o.get("id") {
+        t.id = serde_json::from_value(id.clone()).map_err(|e| format!("id: {e}"))?;
+    }
+    t.locals = list(o, "locals", parse_local)?;
     t.enabled = flag("enabled")?;
     t.initially_on = flag("initially_on")?;
     t.events = list(o, "events", parse_call)?;

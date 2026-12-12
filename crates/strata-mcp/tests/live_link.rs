@@ -101,7 +101,15 @@ impl FakeEditor {
                             history = History::default();
                             Ok(json!({}))
                         }
-                        LinkKind::Saved { .. } => Ok(json!({})),
+                        LinkKind::Query(strata_core::ops::query::Query::Document) => {
+                            let mut result = serde_json::to_value(&*doc).unwrap();
+                            result["_editor_snapshot"] = json!([7, history.revision()]);
+                            Ok(result)
+                        }
+                        LinkKind::Saved { snapshot, .. } => {
+                            assert_eq!(snapshot, Some([7, history.revision()]));
+                            Ok(json!({}))
+                        }
                         other => link::execute(other, &mut doc, &mut history),
                     }
                 };
@@ -226,7 +234,23 @@ fn routed_tool_calls_reach_the_editor() {
     // Errors from the editor come back as tool errors.
     let e = call(&strata, "move_object", json!({"id": 999, "x": 1, "y": 1})).unwrap_err();
     assert!(e.contains("object 999"), "{e}");
+    let plan = json!({"steps":[
+        {"tool":"terrain_brush","arguments":{"tool":"flatten","rect":[5,5,10,10],"height":15}},
+        {"tool":"create_trigger","arguments":{"name":"Timer","events":[{"function":"TriggerAddEventTimeElapsed","args":{"dur":7}}]}}
+    ]});
+    let result = call(&strata, "apply_edits", plan.clone()).unwrap();
+    assert_eq!(result["target"], "editor");
+    assert_eq!(editor.doc.lock().unwrap().terrain.height_at_vertex(8,8), 15.0);
+    assert_eq!(editor.doc.lock().unwrap().triggers.triggers().len(), 2);
+    call(&strata, "undo", json!({})).unwrap();
+    assert_eq!(editor.doc.lock().unwrap().terrain.height_at_vertex(8,8), 12.0);
+    assert_eq!(editor.doc.lock().unwrap().triggers.triggers().len(), 1);
     editor.allow_edits.store(false, Ordering::Relaxed);
+    let preview = call(&strata, "preview_edits", plan.clone()).unwrap();
+    assert_eq!(preview["target"], "editor");
+    assert_eq!(preview["triggers"], 2);
+    assert!(call(&strata, "apply_edits", plan).unwrap_err().contains("Allow AI edits"));
+    assert_eq!(editor.doc.lock().unwrap().triggers.triggers().len(), 1);
     let e = call(
         &strata,
         "place_object",
@@ -260,6 +284,7 @@ fn routed_tool_calls_reach_the_editor() {
     let path = dir.join("live.strata.json");
     let saved = call(&strata, "map_save", json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(saved["target"], "editor");
+    assert!(saved.get("warning").is_none(), "{saved}");
     let back: MapDocument = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(back.info.name, "From AI");
     let _ = std::fs::remove_dir_all(dir);

@@ -233,7 +233,15 @@ impl EditorState {
 
     /// Replace the open document (after New / Open).
     pub fn load(&mut self, doc: MapDocument, file_name: Option<String>) {
-        let ui = std::mem::take(&mut self.ui);
+        // Panel caches and pending interactions belong to the previous document,
+        // even when the next map has the same name, dimensions and revision.
+        let mut viewport = std::mem::take(&mut self.ui.viewport);
+        viewport.reset_document();
+        let ui = PanelStates {
+            viewport,
+            mcp: std::mem::take(&mut self.ui.mcp),
+            ..PanelStates::default()
+        };
         *self = Self {
             mode: self.mode,
             brush: self.brush,
@@ -249,13 +257,14 @@ impl EditorState {
 
     /// Record an edit that has already been applied to `doc`.
     pub fn push_edit(&mut self, label: impl Into<String>, edit: Edit) {
+        let edit = edit.sync_player_starts(&mut self.doc);
         self.history.push(label, Origin::User, edit);
     }
 
     /// Apply and record an edit.
     pub fn commit(&mut self, label: impl Into<String>, edit: Edit) {
-        self.history
-            .commit(&mut self.doc, label, Origin::User, edit);
+        edit.apply(&mut self.doc, true);
+        self.push_edit(label, edit);
     }
 
     /// Run a serializable op (command palette, MCP) and record it.
@@ -289,6 +298,12 @@ impl EditorState {
             if !self.doc.regions.iter().any(|x| x.id == r) {
                 self.selection.region = None;
             }
+        }
+        if self.selection.camera.is_some_and(|id| !self.doc.cameras.iter().any(|c| c.id == id)) {
+            self.selection.camera = None;
+        }
+        if self.selection.trigger.is_some_and(|id| self.doc.triggers.find(id).is_none() && self.doc.triggers.function(id).is_none()) {
+            self.selection.trigger = None;
         }
         if let Some(i) = self.selection.data_entry {
             if i >= self.doc.data.entries.len() {

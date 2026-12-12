@@ -264,16 +264,43 @@ fn save_info(doc: &MapDocument, new: bool, strings: &strata_core::strings::Strin
     let orig = &doc.passthrough;
     let players = file_players(doc, new);
 
+    // Store a player's start as a reference to the actual placed point.
+    // Preserve unresolved original ids on lossless round trips.
+    let records = |original: &[info::PlayerRec]| {
+        let original_objects = std::cell::LazyCell::new(|| {
+            parse_xml(orig, OBJECTS).map(|d| objects::parse(&d).0).unwrap_or_default()
+        });
+        let mut recs = info::recs_from_players(&players, original);
+        for (p, rec) in players.iter().zip(&mut recs) {
+            match p.start_location {
+                Some(pos) => {
+                    let at = |o: &strata_core::objects::PlacedObject| o.position.truncate() == pos;
+                    if rec.start_point != 0 && doc.objects.get(strata_core::objects::ObjectId(rec.start_point)).is_some_and(at) {
+                        continue;
+                    }
+                    if let Some(point) = doc.objects.objects.iter().find(|o| o.is_start_location() && at(o)) {
+                        rec.start_point = point.id.0;
+                    }
+                }
+                // Only clear an assignment that the loader could resolve.
+                None if rec.start_point != 0 && original_objects.iter().any(|o| o.id.0 == rec.start_point) => {
+                    rec.start_point = 0;
+                }
+                None => {}
+            }
+        }
+        recs
+    };
     // MapInfo
     match lookup(orig, MAP_INFO) {
         Some(b) => {
             if let Ok(f) = info::parse_mapinfo(b) {
-                let recs = f.players.as_ref().map(|p| info::recs_from_players(&players, p));
+                let recs = f.players.as_deref().map(records);
                 put_if_changed(out, MAP_INFO, info::patch_mapinfo(b, &f, &doc.info, recs.as_deref()));
             }
         }
         None => {
-            let recs = info::recs_from_players(&players, &[]);
+            let recs = records(&[]);
             put(out, MAP_INFO, info::new_mapinfo(&doc.info, &recs));
         }
     }
@@ -339,24 +366,29 @@ fn save_info(doc: &MapDocument, new: bool, strings: &strata_core::strings::Strin
 }
 
 fn save_data(doc: &MapDocument, out: &mut FileMap) {
+    use strata_core::catalog::{file_stem, CatalogEntry};
     let orig = &doc.passthrough;
-    let mut by_file: BTreeMap<String, Vec<&strata_core::catalog::CatalogEntry>> = BTreeMap::new();
+    // Group once per MPQ path. An imported unitdata.xml and a new UnitData
+    // entry otherwise each replace the same archive member on save.
+    let mut by_file: BTreeMap<String, Vec<&CatalogEntry>> = BTreeMap::new();
     for e in &doc.data.entries {
-        by_file.entry(e.file.trim_end_matches(".xml").to_owned()).or_default().push(e);
+        by_file.entry(file_stem(&e.file).to_ascii_lowercase()).or_default().push(e);
     }
     // Files that were catalogs originally but now have no entries.
     for (path, bytes) in orig {
         if let Some(file) = catalog::file_of(path) {
-            if catalog::parse(file, bytes).is_some() && !by_file.keys().any(|k| k.eq_ignore_ascii_case(file)) {
-                by_file.insert(file.to_owned(), Vec::new());
+            let key = file.to_ascii_lowercase();
+            if !by_file.contains_key(&key) && catalog::parse(file, bytes).is_some() {
+                by_file.insert(key, Vec::new());
             }
         }
     }
-    for (file, entries) in by_file {
-        let path = catalog::path_of(&file);
+    for (key, entries) in by_file {
+        let file = entries.first().map_or(key.as_str(), |e| file_stem(&e.file));
+        let path = catalog::path_of(file);
         let orig_bytes = lookup(orig, &path);
         if let Some(b) = orig_bytes {
-            if let Some(orig_entries) = catalog::parse(&file, b) {
+            if let Some(orig_entries) = catalog::parse(file, b) {
                 let same = orig_entries.len() == entries.len()
                     && orig_entries.iter().zip(&entries).all(|(a, b)| a.node == b.node);
                 if same {

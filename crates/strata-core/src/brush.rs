@@ -135,15 +135,18 @@ pub fn dab(terrain: &mut Terrain, brush: &Brush, center: glam::Vec2) -> VertexRe
     let off = if per_cell { 0.5 } else { 0.0 };
     let x0 = ((center.x - r - off).floor().max(0.0) as u32).min(gw);
     let y0 = ((center.y - r - off).floor().max(0.0) as u32).min(gh);
-    let x1 = ((center.x + r - off).ceil().max(0.0) as u32 + 1).min(gw);
-    let y1 = ((center.y + r - off).ceil().max(0.0) as u32 + 1).min(gh);
+    let x1 = ((center.x + r - off).ceil().max(0.0) as u32).saturating_add(1).min(gw);
+    let y1 = ((center.y + r - off).ceil().max(0.0) as u32).saturating_add(1).min(gh);
     let rect = VertexRect { x0, y0, x1, y1 };
     if rect.is_empty() {
         return rect;
     }
 
-    let weight_at = |x: u32, y: u32| brush.weight_at(center, x, y, per_cell);
+    apply_weights(terrain, brush, rect, |x, y| brush.weight_at(center, x, y, per_cell))
+}
 
+fn apply_weights(terrain: &mut Terrain, brush: &Brush, rect: VertexRect, weight_at: impl Fn(u32, u32) -> f32) -> VertexRect {
+    let VertexRect { x0, y0, x1, y1 } = rect;
     let s = brush.strength.clamp(0.0, 1.0);
     match brush.tool {
         BrushTool::Raise | BrushTool::Lower | BrushTool::Flatten { .. } | BrushTool::Noise { .. } => {
@@ -232,7 +235,8 @@ pub fn dab(terrain: &mut Terrain, brush: &Brush, center: glam::Vec2) -> VertexRe
                     let old = terrain.cliff_levels[i];
                     if old != level {
                         terrain.cliff_levels[i] = level;
-                        terrain.heights[i] += (level as f32 - old as f32) * CLIFF_LEVEL_HEIGHT;
+                        terrain.heights[i] = (terrain.heights[i] + (level as f32 - old as f32) * CLIFF_LEVEL_HEIGHT)
+                            .clamp(-16.0, 64.0);
                     }
                 }
             }
@@ -318,6 +322,15 @@ impl Stroke {
         }
         self.rect = self.rect.union(&r);
         r
+    }
+
+    /// Apply once at uniform weight. A rectangle includes its boundary
+    /// vertices and only the cells between them.
+    pub(crate) fn fill(&mut self, terrain: &mut Terrain, [x0, y0, x1, y1]: [u32; 4]) {
+        let border = u32::from(!matches!(self.brush.tool, BrushTool::Pathing { .. }));
+        let rect = VertexRect { x0, y0, x1: x1 + border, y1: y1 + border };
+        let changed = apply_weights(terrain, &self.brush, rect, |_, _| 1.0);
+        self.rect = self.rect.union(&changed);
     }
 
     /// Accumulated rect touched so far.

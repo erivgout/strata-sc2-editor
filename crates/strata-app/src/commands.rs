@@ -182,15 +182,16 @@ impl Command {
             Command::Undo => "revert back",
             Command::Redo => "again forward",
             Command::ShowShortcuts => "keys keyboard hotkeys help",
-            Command::SetMode(Mode::Sculpt) => "terrain height raise lower smooth",
+            Command::SetMode(Mode::Sculpt) => "terrain height raise lower smooth flatten noise sample rectangle",
             Command::SetMode(Mode::Paint) => "texture terrain",
             Command::SetMode(Mode::Cliff) => "cliffs level ramp",
             Command::SetMode(Mode::Pathing) => "walkable buildable",
+            Command::SetMode(Mode::Select) => "find objects search placed select frame",
             Command::SetMode(Mode::Units) => "place",
             Command::SetMode(Mode::Doodads) => "props decoration place",
             Command::SetMode(Mode::Points) => "markers start location",
             Command::Workspace(Workspace::Map) => "terrain viewport switch layout",
-            Command::Workspace(Workspace::Triggers) => "script galaxy events switch layout",
+            Command::Workspace(Workspace::Triggers) => "script galaxy events actions templates switch layout",
             Command::Workspace(Workspace::Data) => "catalog units abilities switch layout",
             Command::Workspace(Workspace::Text) => "strings localization switch layout",
             Command::FocusTab(Tab::Strings) => "strings localization",
@@ -779,7 +780,7 @@ impl ShortcutsOverlay {
             return;
         }
         let t = theme::tokens(ctx);
-        let groups: [(&str, Vec<(String, String)>); 5] = [
+        let groups: [(&str, Vec<(String, String)>); 8] = [
             (
                 "File",
                 [
@@ -837,6 +838,36 @@ impl ShortcutsOverlay {
                     .collect(),
             ),
             (
+                "Terrain",
+                vec![
+                    ("Fill rectangle".into(), "Shift + drag".into()),
+                    ("Sample height, layer or cliff".into(), "I".into()),
+                    ("Brush radius".into(), "[  ]".into()),
+                    ("Brush strength".into(), "Shift + [  ]".into()),
+                    ("Cancel stroke".into(), "Esc".into()),
+                ],
+            ),
+            (
+                "Triggers",
+                vec![
+                    ("Add line".into(), ctx.format_shortcut(&ks(Modifiers::COMMAND, Key::Enter))),
+                    ("Move line".into(), "Alt + ↑ ↓".into()),
+                    ("Duplicate".into(), ctx.format_shortcut(&ks(Modifiers::COMMAND, Key::D))),
+                    ("Toggle action".into(), ctx.format_shortcut(&ks(Modifiers::COMMAND, Key::Slash))),
+                ],
+            ),
+            (
+                "Map view",
+                vec![
+                    ("Frame selection".into(), "F".into()),
+                    ("Frame map".into(), "Home".into()),
+                    ("Grid / snapping".into(), "G / N".into()),
+                    ("Contours / pathing".into(), "C / P".into()),
+                    ("Rotate view".into(), "Q / E".into()),
+                    ("Top view".into(), "T".into()),
+                ],
+            ),
+            (
                 "Command palette",
                 vec![
                     ("Move selection".into(), "⏶ ⏷".into()),
@@ -860,29 +891,30 @@ impl ShortcutsOverlay {
                     });
                 });
                 ui.label(
-                egui::RichText::new(
-                    "Shortcuts that edit (undo, number keys) pause while you type in a text field.",
-                )
-                .color(t.text_dim),
-            );
+                    egui::RichText::new("Editing shortcuts pause while you type in a text field.")
+                        .color(t.text_dim),
+                );
                 ui.add_space(12.0);
-                ui.columns(2, |cols| {
-                    for (gi, (title, items)) in groups.iter().enumerate() {
-                        let ui = &mut cols[if gi % 2 == 0 { 0 } else { 1 }];
-                        ui.label(egui::RichText::new(*title).text_style(egui::TextStyle::Heading));
-                        ui.add_space(4.0);
-                        egui::Grid::new(("sc-grid", gi))
-                            .num_columns(2)
-                            .spacing([16.0, 6.0])
-                            .show(ui, |ui| {
-                                for (label, keys) in items {
-                                    ui.label(label);
-                                    keycap(ui, keys, &t);
-                                    ui.end_row();
-                                }
-                            });
-                        ui.add_space(12.0);
-                    }
+                let height = (ctx.content_rect().height() - 170.0).clamp(100.0, 760.0);
+                egui::ScrollArea::vertical().min_scrolled_height(height).max_height(height).show(ui, |ui| {
+                    ui.columns(2, |cols| {
+                        for (gi, (title, items)) in groups.iter().enumerate() {
+                            let ui = &mut cols[if gi % 2 == 0 { 0 } else { 1 }];
+                            ui.label(egui::RichText::new(*title).text_style(egui::TextStyle::Heading));
+                            ui.add_space(4.0);
+                            egui::Grid::new(("sc-grid", gi))
+                                .num_columns(2)
+                                .spacing([16.0, 6.0])
+                                .show(ui, |ui| {
+                                    for (label, keys) in items {
+                                        ui.label(label);
+                                        keycap(ui, keys, &t);
+                                        ui.end_row();
+                                    }
+                                });
+                            ui.add_space(12.0);
+                        }
+                    });
                 });
             });
         if resp.should_close() {

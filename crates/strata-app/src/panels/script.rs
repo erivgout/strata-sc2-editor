@@ -175,13 +175,20 @@ pub fn highlight_galaxy_marked(ctx: &egui::Context, text: &str, marks: &[(Range<
     // Split spans at mark boundaries.
     let mut marks: Vec<&(Range<usize>, Color32)> = marks.iter().filter(|(r, _)| r.start < r.end && r.end <= text.len()).collect();
     marks.sort_by_key(|(r, _)| r.start);
-    let mut cuts: Vec<usize> = marks.iter().flat_map(|(r, _)| [r.start, r.end]).collect();
-    cuts.sort_unstable();
+    // Both lists are ordered. Visit each search hit once, even for common
+    // terms in a large imported script.
+    let mut next = 0;
     for (range, color) in spans {
         let mut s = range.start;
-        let inner: Vec<usize> = cuts.iter().copied().filter(|c| *c > range.start && *c < range.end).collect();
-        for e in inner.into_iter().chain(std::iter::once(range.end)) {
-            let bg = marks.iter().find(|(r, _)| r.start <= s && s < r.end).map(|(_, c)| *c).unwrap_or(Color32::TRANSPARENT);
+        while s < range.end {
+            while next < marks.len() && marks[next].0.end <= s {
+                next += 1;
+            }
+            let (e, bg) = match marks.get(next) {
+                Some((r, _)) if r.start > s => (range.end.min(r.start), Color32::TRANSPARENT),
+                Some((r, color)) => (range.end.min(r.end), *color),
+                None => (range.end, Color32::TRANSPARENT),
+            };
             job.sections.push(egui::text::LayoutSection {
                 leading_space: 0.0,
                 byte_range: egui::text::ByteIndex(s)..egui::text::ByteIndex(e),
@@ -207,6 +214,7 @@ struct Cache {
 #[derive(Default)]
 pub struct ScriptState {
     cache: Option<Cache>,
+    show_draft: bool,
     search: String,
     focus_search: bool,
     /// Index into the current match list.
@@ -252,9 +260,33 @@ fn line_of(starts: &[usize], byte: usize) -> usize {
 
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     let tk = theme::tokens(ui.ctx());
+    if state.doc.editor_script().is_some() {
+        let st = &mut state.ui.script;
+        let was_draft = st.show_draft;
+        if st.pending_reveal.is_some() {
+            st.show_draft = true;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut st.show_draft, false, "Original script");
+            ui.selectable_value(&mut st.show_draft, true, "Strata draft");
+            let hint = if st.show_draft { "Cannot merge into this archive" } else { "Read-only · preserved on save" };
+            ui.label(egui::RichText::new(hint).small().color(tk.text_dim));
+        });
+        if st.show_draft != was_draft {
+            st.cache = None;
+            st.match_index = 0;
+            st.marked_line = None;
+            st.cursor_line = None;
+            st.scroll_to = Some(0);
+        }
+    }
     let key = cache_key(state);
     if state.ui.script.cache.as_ref().is_none_or(|c| c.key != key) {
-        let gen = galaxy::generate_full(&state.doc);
+        let gen = if state.ui.script.show_draft {
+            galaxy::generate_full(&state.doc)
+        } else {
+            galaxy::preview(&state.doc)
+        };
         let lint = galaxy::lint(&gen.script);
         let line_starts: Vec<usize> =
             std::iter::once(0).chain(gen.script.match_indices('\n').map(|(i, _)| i + 1)).filter(|i| *i <= gen.script.len()).collect();
@@ -372,8 +404,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 }
             }
         }
+        // match_indices returns disjoint ranges. Only a flashed line can overlap.
+        let flash = marks.first().map(|(range, _)| range.clone());
         for (n, r) in found.iter().enumerate() {
-            if marks.iter().any(|(m, _)| m.start < r.end && r.start < m.end) {
+            if flash.as_ref().is_some_and(|m| m.start < r.end && r.start < m.end) {
                 continue;
             }
             let strength = if Some(n) == Some(st.match_index) { 0.55 } else { 0.25 };
@@ -413,14 +447,49 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     });
 
     if let Some(id) = jump {
-        state.selection.trigger = Some(id);
-        state.request(AppAction::FocusTab(Tab::Triggers));
+        if let Some((_, _, name)) = cache.gen.sections.iter().find(|(_, i, _)| *i == id) {
+            let name = name.clone();
+            super::triggers::reveal(state, &name);
+            state.request(AppAction::FocusTab(Tab::Triggers));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_named_map_replaces_the_script_preview_and_clears_stale_tools() {
+        use strata_core::MapDocument;
+        let ctx = egui::Context::default();
+        let mut state = EditorState::new(MapDocument::new("Workshop", 32, 32));
+        let draw = |state: &mut EditorState| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| show(ui, state));
+            out.textures_delta.clear();
+            state.ui.script.cache.as_ref().unwrap().gen.script.clone()
+        };
+        state.doc.triggers.custom_script = "// old script".into();
+        assert!(draw(&mut state).contains("old script"));
+        state.ui.viewport.tools.settings.paint_layer = 4;
+        state.ui.viewport.tools.settings.flatten_height = Some(22.0);
+        state.ui.viewport.show_grid = false;
+        state.ui.mcp.settings.allow_edits = false;
+        let mut next = MapDocument::new("Workshop", 32, 32);
+        next.triggers.custom_script = "// new script".into();
+        state.load(next, None);
+        let text = draw(&mut state);
+        assert!(text.contains("new script") && !text.contains("old script"));
+        assert_eq!(state.ui.viewport.tools.settings.paint_layer, 0);
+        assert_eq!(state.ui.viewport.tools.settings.flatten_height, None);
+        assert!(!state.ui.viewport.show_grid);
+        assert!(!state.ui.mcp.settings.allow_edits);
+
+        let mut archive = MapDocument::new_flat("Other", 32, 32, 2, false);
+        archive.passthrough.insert("MapScript.galaxy".into(), b"// existing archive script".to_vec());
+        state.load(archive, None);
+        assert!(draw(&mut state).contains("existing archive script"));
+    }
 
     #[test]
     fn highlight_covers_text() {

@@ -19,7 +19,7 @@
 //! holds the point type ("Normal", "StartLoc"). Unchanged elements are
 //! copied verbatim; unknown element kinds are always kept.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use strata_core::catalog::XmlNode;
 use strata_core::objects::{ObjectId, ObjectKind, PlacedObject};
@@ -261,8 +261,8 @@ pub fn write(orig: Option<&Doc>, objects: &[PlacedObject], cameras: &[Camera]) -
     let nl = orig.map(Doc::newline).unwrap_or("\r\n");
     let obj_by_id: HashMap<u32, &PlacedObject> = objects.iter().map(|o| (o.id.0, o)).collect();
     let cam_by_id: HashMap<u32, &Camera> = cameras.iter().map(|c| (c.id.0, c)).collect();
-    let mut used_obj: HashMap<u32, ()> = HashMap::new();
-    let mut used_cam: HashMap<u32, ()> = HashMap::new();
+    let mut used_obj = HashSet::new();
+    let mut used_cam = HashSet::new();
     let Some(doc) = orig else {
         let mut s = String::from(xml::DECL);
         s.push_str(nl);
@@ -287,14 +287,14 @@ pub fn write(orig: Option<&Doc>, objects: &[PlacedObject], cameras: &[Camera]) -
         |el| {
             if let Some(prev) = object_from(el) {
                 match obj_by_id.get(&prev.id.0) {
-                    Some(cur) if cur.kind == prev.kind && used_obj.insert(prev.id.0, ()).is_none() => {
+                    Some(cur) if cur.kind == prev.kind && used_obj.insert(prev.id.0) => {
                         if **cur == prev { Keep::Raw } else { Keep::Replace(object_xml(Some(doc), cur, Some(el))) }
                     }
                     _ => Keep::Drop,
                 }
             } else if let Some(prev) = camera_from(el) {
                 match cam_by_id.get(&prev.id.0) {
-                    Some(cur) if used_cam.insert(prev.id.0, ()).is_none() => {
+                    Some(cur) if used_cam.insert(prev.id.0) => {
                         if **cur == prev { Keep::Raw } else { Keep::Replace(camera_xml(cur, Some(el), nl)) }
                     }
                     _ => Keep::Drop,
@@ -305,15 +305,16 @@ pub fn write(orig: Option<&Doc>, objects: &[PlacedObject], cameras: &[Camera]) -
         },
         &[],
     );
-    // Second pass for objects/cameras that had no element yet.
+    // The first pass matched both id and kind. Reuse its sets so appending a
+    // single object does not reparse every original element for every id.
     let fresh: Vec<String> = objects
         .iter()
-        .filter(|o| !doc.root.children.iter().any(|c| object_from(c).is_some_and(|p| p.id == o.id && p.kind == o.kind)))
+        .filter(|o| !used_obj.contains(&o.id.0))
         .map(|o| object_xml(None, o, None))
         .chain(
             cameras
                 .iter()
-                .filter(|c| !doc.root.children.iter().any(|e| camera_from(e).is_some_and(|p| p.id == c.id)))
+                .filter(|c| !used_cam.contains(&c.id.0))
                 .map(|c| camera_xml(c, None, nl)),
         )
         .collect();
@@ -365,6 +366,24 @@ mod tests {
         let (o2, c2) = parse(&re);
         assert_eq!(o2, objs);
         assert_eq!(c2, cams);
+    }
+
+    #[test]
+    fn replaced_kind_and_new_camera_are_written_once() {
+        let doc = xml::parse(SRC).unwrap();
+        let (mut objects, mut cameras) = parse(&doc);
+        let id = objects.remove(0).id;
+        let mut point = PlacedObject::new(id, ObjectKind::Point, "Normal", Vec3::new(8.0, 12.0, 0.0));
+        point.name = "Landing".into();
+        objects.push(point);
+        cameras.push(Camera::new(ObjectId(322), "Arrival", Vec2::new(8.0, 12.0)));
+        let bytes = write(Some(&doc), &objects, &cameras);
+        let saved = xml::parse_bytes(&bytes).unwrap();
+        let (actual, views) = parse(&saved);
+        assert_eq!(actual, objects);
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[1].name, "Arrival");
+        assert_eq!(write(Some(&saved), &actual, &views), bytes);
     }
 
     #[test]

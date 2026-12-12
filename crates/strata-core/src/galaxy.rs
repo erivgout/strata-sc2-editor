@@ -632,8 +632,20 @@ fn emit_function(o: &mut String, g: &Gen, f: &CustomFunction, sections: &mut Vec
     keys.append(&mut fg.text_keys);
 }
 
+/// Generate exactly one section without searching user-authored comments for headers.
+pub(crate) fn trigger_section(doc: &MapDocument, t: &Trigger) -> String {
+    let mut out = String::new();
+    let g = Gen::new(&doc.triggers, Some(doc));
+    emit_trigger(&mut out, &g, t, &mut Vec::new(), &mut Vec::new());
+    out.trim_end().to_owned()
+}
+
 fn emit_trigger(o: &mut String, g: &Gen, t: &Trigger, sections: &mut Vec<(usize, TriggerId, String)>, keys: &mut Vec<String>) {
     sections.push((line_count(o) + 1, t.id, t.name.clone()));
+    if !t.enabled {
+        let _ = writeln!(o, "{RULE}\n// Trigger: {} (disabled, not generated)\n{RULE}\n", t.name);
+        return;
+    }
     header(o, &format!("Trigger: {}", t.name));
     comment_lines(o, &t.comment, "");
     let name = ident(&t.name);
@@ -683,6 +695,18 @@ fn emit_trigger(o: &mut String, g: &Gen, t: &Trigger, sections: &mut Vec<(usize,
     }
     let _ = writeln!(o, "}}\n");
     keys.append(&mut tg.text_keys);
+}
+
+/// Show the script the map uses. The archive bytes remain untouched, even
+/// when the preview normalizes a BOM or CRLF for the text editor.
+pub fn preview(doc: &MapDocument) -> Generated {
+    match doc.editor_script() {
+        Some(bytes) => Generated {
+            script: String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').replace("\r\n", "\n"),
+            ..Generated::default()
+        },
+        None => generate_full(doc),
+    }
 }
 
 /// Generate MapScript.galaxy for a document.
@@ -779,12 +803,7 @@ pub fn generate_lib(lib: &TriggerLibrary, doc: Option<&MapDocument>, map_name: &
         emit_function(&mut o, &g, f, &mut sections, &mut keys);
     }
     for t in &triggers {
-        if t.enabled {
-            emit_trigger(&mut o, &g, t, &mut sections, &mut keys);
-        } else {
-            sections.push((line_count(&o) + 1, t.id, t.name.clone()));
-            let _ = writeln!(o, "{RULE}\n// Trigger: {} (disabled, not generated)\n{RULE}\n", t.name);
-        }
+        emit_trigger(&mut o, &g, t, &mut sections, &mut keys);
     }
 
     header(&mut o, "Trigger Initialization");

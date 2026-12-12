@@ -5,6 +5,51 @@ use strata_core::triggers::TriggerLibrary;
 use strata_core::{MapDocument, Race, Vec2, Vec3};
 use strata_format::{load_files, mark_saved, save_files, FileMap};
 
+#[test]
+fn mixed_case_catalog_edits_share_one_file_and_keep_both_entries() {
+    let mut files = save_files(&sample_doc()).unwrap();
+    let original = "Base.SC2Data/GameData/UnitData.xml";
+    let imported = "Base.SC2Data/GameData/unitdata.XML";
+    let bytes = files.remove(original).unwrap();
+    files.insert(imported.to_owned(), bytes);
+    let mut doc = load_files(files).unwrap();
+    doc.data.entries[0].set_field("LifeMax", "85");
+    doc.data.entries.push(CatalogEntry::new("UnitData", "CUnit", "Scout", Some("Marine")));
+    doc.dirty.data = true;
+    let saved = save_files(&doc).unwrap();
+    assert!(saved.contains_key(imported) && !saved.contains_key(original));
+    let reopened = load_files(saved).unwrap();
+    assert_eq!(reopened.data.entries.len(), 2);
+    assert_eq!(reopened.data.find("CUnit", "Marine").unwrap().field("LifeMax"), Some("85"));
+    assert_eq!(reopened.data.find("CUnit", "Scout").unwrap().parent(), Some("Marine"));
+    assert!(reopened.data.entries.iter().all(|e| e.kind() == strata_core::catalog::CatalogKind::Unit));
+}
+
+#[test]
+fn melee_bases_roundtrip_on_small_and_rectangular_maps() {
+    for (width, height) in [(48, 48), (128, 96), (65, 51)] {
+        let mut doc = MapDocument::new("Melee", width, height);
+        doc.seed_melee_bases().unwrap();
+        assert!(doc.seed_melee_bases().is_err());
+        let loaded = load_files(save_files(&doc).unwrap()).unwrap();
+        let objects = &loaded.objects.objects;
+        assert_eq!(objects.len(), 22);
+        for pair in objects[..11].iter().zip(&objects[11..]) {
+            let (a, b) = pair;
+            assert_eq!(a.type_id, b.type_id);
+            assert_eq!(a.position.truncate() + b.position.truncate(), loaded.world_size());
+            assert!(a.position.x >= 8. && a.position.y >= 8.);
+            assert!(b.position.x <= width as f32 - 8. && b.position.y <= height as f32 - 8.);
+            assert_eq!((a.player, b.player), (0, 0));
+        }
+        for p in &doc.info.players {
+            let slot = loaded.info.players.iter().find(|s| s.id == p.id).unwrap();
+            assert_eq!(slot.start_location, p.start_location);
+            assert!(objects.iter().any(|o| o.is_start_location() && Some(o.position.truncate()) == slot.start_location));
+        }
+    }
+}
+
 fn changed(a: &FileMap, b: &FileMap) -> Vec<String> {
     let mut keys: Vec<String> = a.keys().chain(b.keys()).cloned().collect();
     keys.sort();

@@ -78,11 +78,11 @@ impl CliffOp {
 #[derive(Debug, Clone)]
 pub struct ToolSettings {
     pub sculpt: SculptTool,
+    pub flatten_height: Option<f32>,
     pub paint_layer: usize,
     pub paint_erase: bool,
     pub cliff_op: CliffOp,
     pub cliff_level: u8,
-    pub pathing_flags: u8,
     pub pathing_clear: bool,
     /// Snap moves and placements to `snap_step`.
     pub snap: bool,
@@ -99,11 +99,11 @@ impl Default for ToolSettings {
     fn default() -> Self {
         Self {
             sculpt: SculptTool::Raise,
+            flatten_height: None,
             paint_layer: 0,
             paint_erase: false,
             cliff_op: CliffOp::Set,
             cliff_level: 3,
-            pathing_flags: strata_core::terrain::pathing::UNWALKABLE,
             pathing_clear: false,
             snap: true,
             snap_step: 0.5,
@@ -148,6 +148,7 @@ impl ToolInput {
 pub struct ToolState {
     pub settings: ToolSettings,
     pub(crate) stroke: Option<brush::ActiveStroke>,
+    pub(crate) fill: Option<brush::ActiveFill>,
     pub(crate) drag: Option<select::Drag>,
     /// Vertex rect touched by brush dabs this frame (cells for pathing).
     pub frame_dirty: Option<VertexRect>,
@@ -156,7 +157,7 @@ pub struct ToolState {
 
 impl ToolState {
     pub fn is_busy(&self) -> bool {
-        self.stroke.is_some() || self.drag.is_some()
+        self.stroke.is_some() || self.drag.is_some() || self.fill.is_some()
     }
 
     pub fn stroking(&self) -> bool {
@@ -166,11 +167,15 @@ impl ToolState {
     pub fn handle(&mut self, ctx: &egui::Context, state: &mut EditorState, input: &ToolInput) {
         if self.last_mode != Some(state.mode) {
             // Finish anything the previous mode left open.
+            self.fill = None;
             self.finish_stroke(state);
             self.cancel_drag(state);
             self.last_mode = Some(state.mode);
         }
         if input.keys && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.fill.take().is_some() {
+                return;
+            }
             if self.stroke.is_some() {
                 self.cancel_stroke(state);
             } else if self.drag.is_some() {
@@ -181,6 +186,11 @@ impl ToolState {
                 state.selection.objects.clear();
                 state.selection.region = None;
                 state.selection.camera = None;
+            }
+        }
+        if input.keys && !self.is_busy() && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::I)) {
+            if let Some(p) = input.hover {
+                self.sample_brush(state, p.truncate());
             }
         }
         match state.mode {

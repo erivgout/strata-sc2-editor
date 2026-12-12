@@ -15,34 +15,6 @@ pub struct MapPropsState {
     new_dep: String,
 }
 
-/// Common SC2 terrain sets (tileset ids as written in MapInfo).
-pub const TILESETS: &[&str] = &[
-    "Agria",
-    "Aiur",
-    "Avernus",
-    "Bel'Shir",
-    "Braxis",
-    "Castanar",
-    "Char",
-    "Haven",
-    "Korhal",
-    "Mar Sara",
-    "Meinhoff",
-    "Monlyth",
-    "New Folsom",
-    "Redstone",
-    "Shakuras",
-    "Space Platform",
-    "Tarsonis",
-    "Typhon",
-    "Ulaan",
-    "Ulnar",
-    "Valhalla",
-    "Xil",
-    "Zerus",
-    "Zhakul'Das",
-];
-
 /// SC2's player color presets.
 pub const PLAYER_COLORS: &[(&str, [u8; 3])] = &[
     ("Red", [180, 20, 30]),
@@ -224,8 +196,8 @@ pub fn show(ui: &mut Ui, state: &mut EditorState) {
                     .selected_text(&v)
                     .width(160.0)
                     .show_ui(ui, |ui| {
-                        for t in TILESETS {
-                            ui.selectable_value(&mut v, (*t).to_owned(), *t);
+                        for family in strata_core::known::TEXTURE_FAMILIES {
+                            ui.selectable_value(&mut v, family.tileset.to_owned(), family.label);
                         }
                     });
                 let (_, typed) = commit_text(
@@ -260,7 +232,11 @@ pub fn show(ui: &mut Ui, state: &mut EditorState) {
     playable(ui, &tk, info, &mut set, &mut toast);
 
     section(ui, "Players");
-    players(ui, &tk, info, &mut set);
+    let starts: Vec<_> = state.doc.objects.objects.iter().filter(|o| o.is_start_location()).collect();
+    if starts.is_empty() {
+        hint(ui, &tk, "Place start locations in Points mode to assign them to players.");
+    }
+    players(ui, &tk, info, &starts, &mut set);
 
     section(ui, "Dependencies");
     hint(
@@ -457,7 +433,7 @@ fn color_swatch(ui: &mut Ui, tk: &Tokens, id: u8, color: [u8; 3]) -> Option<[u8;
     picked
 }
 
-fn players(ui: &mut Ui, tk: &Tokens, info: &MapInfo, set: &mut Setter<'_>) {
+fn players(ui: &mut Ui, tk: &Tokens, info: &MapInfo, starts: &[&strata_core::objects::PlacedObject], set: &mut Setter<'_>) {
     egui::Grid::new("mp_players")
         .num_columns(8)
         .striped(true)
@@ -514,7 +490,9 @@ fn players(ui: &mut Ui, tk: &Tokens, info: &MapInfo, set: &mut Setter<'_>) {
                     .width(100.0)
                     .show_ui(ui, |ui| {
                         for c in CONTROLS {
-                            ui.selectable_value(&mut control, c, control_label(c));
+                            if pid != 0 || c == PlayerControl::Neutral {
+                                ui.selectable_value(&mut control, c, control_label(c));
+                            }
                         }
                     });
                 if control != p.control {
@@ -541,11 +519,24 @@ fn players(ui: &mut Ui, tk: &Tokens, info: &MapInfo, set: &mut Setter<'_>) {
                         i.players[n].team = team
                     });
                 }
-                match p.start_location {
-                    Some(s) => ui.label(format!("{:.1}, {:.1}", s.x, s.y)),
-                    None => ui.label(RichText::new("Not placed").color(tk.text_dim)),
+                let mut start = p.start_location;
+                let current = start.map_or_else(|| "Unassigned".to_owned(), |s| format!("{:.1}, {:.1}", s.x, s.y));
+                ui.add_enabled_ui(!starts.is_empty() || start.is_some(), |ui| {
+                    egui::ComboBox::from_id_salt(("mp_start", pid))
+                        .selected_text(current)
+                        .width(105.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut start, None, "Unassigned");
+                            for point in starts {
+                                let pos = point.position.truncate();
+                                let title = format!("{}  ({:.1}, {:.1})", point.display_name(), pos.x, pos.y);
+                                ui.selectable_value(&mut start, Some(pos), title);
+                            }
+                        });
+                });
+                if start != p.start_location {
+                    set(&format!("Assign player {pid} start"), &|i| i.players[n].start_location = start);
                 }
-                .on_hover_text("Place start locations on the map");
                 let can_remove = info.players.len() > 1;
                 let r = ui.add_enabled(can_remove, Button::new("Remove").small());
                 if r.on_disabled_hover_text("A map needs at least one player slot")
@@ -558,7 +549,7 @@ fn players(ui: &mut Ui, tk: &Tokens, info: &MapInfo, set: &mut Setter<'_>) {
                 ui.end_row();
             }
         });
-    let full = info.players.len() >= MAX_PLAYERS;
+    let full = free_slot(&info.players).is_none();
     let b = ui
         .add_enabled(!full, Button::new("Add player slot"))
         .on_disabled_hover_text("SC2 maps have at most 15 player slots");
